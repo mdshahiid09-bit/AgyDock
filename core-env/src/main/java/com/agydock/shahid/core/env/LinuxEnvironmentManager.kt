@@ -10,11 +10,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import java.io.BufferedReader
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
-import java.io.InputStreamReader
+import java.net.InetAddress
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -28,41 +27,50 @@ data class CommandResult(
 
 data class EnvDiagnostics(
     val arch: String,
+    val androidVersion: String,
     val targetSdk: Int,
+    val freeSpaceMb: Long,
     val prefixExists: Boolean,
     val rootfsExists: Boolean,
     val glibcPresent: Boolean,
     val prootAvailable: Boolean,
+    val busyboxAvailable: Boolean,
+    val dnsOk: Boolean,
     val agyInstalled: Boolean,
     val agyVersion: String?,
     val pathEnv: String
-)
+) {
+    fun toShareableReport(logs: List<String>): String = buildString {
+        appendLine("AgyDock Environment Diagnostics")
+        appendLine("Arch: $arch | Android: $androidVersion | targetSdk: $targetSdk")
+        appendLine("Free Space: ${freeSpaceMb} MB")
+        appendLine("Prefix: $prefixExists | Rootfs: $rootfsExists | glibc: $glibcPresent")
+        appendLine("proot: $prootAvailable | busybox: $busyboxAvailable | DNS: $dnsOk")
+        appendLine("agy installed: $agyInstalled | agy version: ${agyVersion ?: "N/A"}")
+        appendLine("PATH: $pathEnv")
+        appendLine("--- Last ${logs.size} log lines ---")
+        logs.takeLast(200).forEach { appendLine(it) }
+    }
+}
 
 /**
- * Manages downloading, verifying, extracting, and executing commands inside AgyDock's
- * on-device Linux environment (Termux bootstrap + optional glibc rootfs via proot).
+ * Manages downloading, verifying, extracting, provisioning, and repairing AgyDock's
+ * on-device Linux environment (Termux bootstrap + Ubuntu arm64 glibc rootfs under proot).
  */
 object LinuxEnvironmentManager {
 
-    // Official Termux bootstrap (arm64) & Ubuntu/Debian rootfs release URLs
-    const val TERMUX_BOOTSTRAP_URL =
-        "https://github.com/termux/termux-packages/releases/latest/download/bootstrap-aarch64.zip"
-    const val UBUNTU_ROOTFS_URL =
-        "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.1-base-arm64.tar.gz"
-
-    private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(180, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .followSslRedirects(true)
-        .retryOnConnectionFailure(true)
-        .build()
+    const val AGY_INSTALLER_URL = "https://antigravity.google/cli/install.sh"
 
     private val _installerState = MutableStateFlow<InstallerState>(InstallerState.Idle)
     val installerState: StateFlow<InstallerState> = _installerState.asStateFlow()
 
     private val _logs = MutableStateFlow<List<String>>(emptyList())
     val logs: StateFlow<List<String>> = _logs.asStateFlow()
+
+    private val probeClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .build()
 
     fun log(message: String) {
         val ts = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
@@ -78,14 +86,14 @@ object LinuxEnvironmentManager {
         val hasShell = File(bin, "sh").exists() ||
             File(bin, "bash").exists() ||
             File(bin, "dash").exists()
-        val hasRootfsShell = File(EnvPaths.rootfsDir(context), "bin/bash").exists() ||
-            File(EnvPaths.rootfsDir(context), "bin/sh").exists()
-        return hasShell || hasRootfsShell
+        return hasShell || isRootfsInstalled(context)
     }
 
     fun isRootfsInstalled(context: Context): Boolean {
         val rootfs = EnvPaths.rootfsDir(context)
-        return File(rootfs, "bin/bash").exists() || File(rootfs, "usr/bin/env").exists()
+        return File(rootfs, "bin/bash").exists() ||
+            File(rootfs, "bin/sh").exists() ||
+            File(rootfs, "usr/bin/env").exists()
     }
 
     fun isAgyInstalled(context: Context): Boolean {
@@ -98,72 +106,114 @@ object LinuxEnvironmentManager {
     suspend fun install(context: Context, option: EnvInstallOption): Boolean = withContext(Dispatchers.IO) {
         EnvPaths.ensureBaseDirs(context)
         val tmpDir = EnvPaths.tmpDir(context)
-        val tempDownload = File(tmpDir, "env_download.tmp")
-        if (tempDownload.exists()) tempDownload.delete()
 
         try {
             when (option) {
                 is EnvInstallOption.MinimalBootstrap -> {
-                    log("Starting minimal Termux bootstrap install...")
-                    downloadFile(
-                        url = TERMUX_BOOTSTRAP_URL,
-                        dest = tempDownload,
-                        label = "Termux Bootstrap (arm64)",
-                        expectedFallbackBytes = 35L * 1024 * 1024
-                    )
-                    _installerState.value = InstallerState.Extracting("Extracting Termux bootstrap...", 0.1f, 0)
-                    FileInputStream(tempDownload).use { fis ->
-                        val count = ArchiveExtractor.extractTermuxBootstrapZip(fis, EnvPaths.prefixDir(context)) { n ->
-                            _installerState.value = InstallerState.Extracting("Extracting Termux bootstrap...", 0.5f, n)
+                    val destZip = File(tmpDir, "bootstrap-aarch64.zip")
+                    if (!isBaseInstalled(context)) {
+                        log("Resolving Termux bootstrap mirrors...")
+                        val candidates = RootfsUrlResolver.resolveTermuxBootstrapCandidates("aarch64", ::log)
+                        ResumableDownloader.downloadWithResume(
+                            candidates = candidates,
+                            destFile = destZip,
+                            expectedFallbackBytes = 35L * 1024 * 1024,
+                            onLog = ::log
+                        ) { p ->
+                            _installerState.value = InstallerState.Downloading(
+                                label = "Termux Bootstrap",
+                                bytesDownloaded = p.bytesDownloaded,
+                                totalBytes = p.totalBytes,
+                                progress = p.progress,
+                                speedText = p.speedText
+                            )
                         }
-                        log("Extracted $count files into ${EnvPaths.prefixDir(context).absolutePath}")
+                        _installerState.value = InstallerState.Extracting("Extracting Termux bootstrap...", 0.2f, 0)
+                        FileInputStream(destZip).use { fis ->
+                            val count = ArchiveExtractor.extractTermuxBootstrapZip(fis, EnvPaths.prefixDir(context)) { n ->
+                                _installerState.value = InstallerState.Extracting("Extracting Termux bootstrap...", 0.7f, n)
+                            }
+                            log("Extracted $count bootstrap files.")
+                        }
+                        destZip.delete()
+                    } else {
+                        log("Termux bootstrap already present; skipping re-extract.")
                     }
                 }
 
                 is EnvInstallOption.AutoFull -> {
-                    log("Starting full Linux environment install...")
-                    // 1. Termux bootstrap base
-                    downloadFile(
-                        url = TERMUX_BOOTSTRAP_URL,
-                        dest = tempDownload,
-                        label = "Termux Bootstrap (arm64)",
-                        expectedFallbackBytes = 35L * 1024 * 1024
-                    )
-                    _installerState.value = InstallerState.Extracting("Extracting base bootstrap...", 0.2f, 0)
-                    FileInputStream(tempDownload).use { fis ->
-                        ArchiveExtractor.extractTermuxBootstrapZip(fis, EnvPaths.prefixDir(context)) { n ->
-                            _installerState.value = InstallerState.Extracting("Extracting base bootstrap...", 0.35f, n)
+                    // Step 1: Termux bootstrap (idempotent)
+                    val bootstrapZip = File(tmpDir, "bootstrap-aarch64.zip")
+                    if (!File(EnvPaths.binDir(context), "sh").exists()) {
+                        log("Resolving Termux bootstrap mirrors...")
+                        val bootCandidates = RootfsUrlResolver.resolveTermuxBootstrapCandidates("aarch64", ::log)
+                        ResumableDownloader.downloadWithResume(
+                            candidates = bootCandidates,
+                            destFile = bootstrapZip,
+                            expectedFallbackBytes = 35L * 1024 * 1024,
+                            onLog = ::log
+                        ) { p ->
+                            _installerState.value = InstallerState.Downloading(
+                                label = "Termux Bootstrap",
+                                bytesDownloaded = p.bytesDownloaded,
+                                totalBytes = p.totalBytes,
+                                progress = p.progress * 0.4f,
+                                speedText = p.speedText
+                            )
                         }
+                        _installerState.value = InstallerState.Extracting("Extracting base bootstrap...", 0.42f, 0)
+                        FileInputStream(bootstrapZip).use { fis ->
+                            ArchiveExtractor.extractTermuxBootstrapZip(fis, EnvPaths.prefixDir(context))
+                        }
+                        bootstrapZip.delete()
                     }
-                    tempDownload.delete()
 
-                    // 2. Ubuntu/Debian arm64 glibc rootfs
-                    downloadFile(
-                        url = UBUNTU_ROOTFS_URL,
-                        dest = tempDownload,
-                        label = "Ubuntu 24.04 arm64 rootfs",
-                        expectedFallbackBytes = 35L * 1024 * 1024
-                    )
-                    _installerState.value = InstallerState.Extracting("Extracting Ubuntu arm64 rootfs...", 0.5f, 0)
-                    val rootfsDir = EnvPaths.rootfsDir(context)
-                    val count = ArchiveExtractor.extractTarArchive(
-                        archiveFile = tempDownload,
-                        targetDir = rootfsDir,
-                        isXz = false,
-                        isGz = true
-                    ) { n ->
-                        _installerState.value = InstallerState.Extracting("Extracting Ubuntu arm64 rootfs...", 0.8f, n)
+                    // Step 2: Ubuntu arm64 glibc rootfs (dynamic URL + resume + SHA256)
+                    val rootfsTar = File(tmpDir, "ubuntu-base-arm64.tar.gz")
+                    if (!isRootfsInstalled(context)) {
+                        log("Resolving Ubuntu arm64 rootfs mirrors...")
+                        val ubuntuCandidates = RootfsUrlResolver.resolveUbuntuRootfsCandidates(::log)
+                        ResumableDownloader.downloadWithResume(
+                            candidates = ubuntuCandidates,
+                            destFile = rootfsTar,
+                            expectedFallbackBytes = 35L * 1024 * 1024,
+                            onLog = ::log
+                        ) { p ->
+                            _installerState.value = InstallerState.Downloading(
+                                label = "Ubuntu arm64 rootfs",
+                                bytesDownloaded = p.bytesDownloaded,
+                                totalBytes = p.totalBytes,
+                                progress = 0.45f + (p.progress * 0.35f),
+                                speedText = p.speedText
+                            )
+                        }
+                        _installerState.value = InstallerState.Extracting("Extracting Ubuntu arm64 rootfs...", 0.82f, 0)
+                        val rootfsDir = EnvPaths.rootfsDir(context)
+                        val count = ArchiveExtractor.extractTarArchive(
+                            archiveFile = rootfsTar,
+                            targetDir = rootfsDir,
+                            isXz = false,
+                            isGz = true
+                        ) { n ->
+                            _installerState.value = InstallerState.Extracting("Extracting Ubuntu arm64 rootfs...", 0.90f, n)
+                        }
+                        rootfsTar.delete()
+                        log("Extracted $count rootfs files.")
+                    } else {
+                        log("Ubuntu rootfs already extracted; resuming configuration.")
                     }
-                    configureRootfsDns(rootfsDir)
-                    log("Extracted $count rootfs files into ${rootfsDir.absolutePath}")
+
+                    configureRootfs(context)
+                    provisionRootfsPackages(context)
                 }
 
                 is EnvInstallOption.LocalArchive -> {
                     val uri = Uri.parse(option.uriString)
-                    log("Importing local archive from $uri")
-                    _installerState.value = InstallerState.Extracting("Copying local archive...", 0.1f, 0)
+                    val localFile = File(tmpDir, "local_archive.tmp")
+                    log("Streaming local archive from $uri...")
+                    _installerState.value = InstallerState.Extracting("Reading local archive...", 0.1f, 0)
                     context.contentResolver.openInputStream(uri)?.use { input ->
-                        FileOutputStream(tempDownload).use { out ->
+                        FileOutputStream(localFile).use { out ->
                             input.copyTo(out, 64 * 1024)
                         }
                     } ?: error("Could not open selected archive")
@@ -172,25 +222,27 @@ object LinuxEnvironmentManager {
                     val rootfsDir = EnvPaths.rootfsDir(context)
                     val count = when {
                         uriLower.endsWith(".tar.xz") || uriLower.endsWith(".txz") ->
-                            ArchiveExtractor.extractTarArchive(tempDownload, rootfsDir, isXz = true, isGz = false)
+                            ArchiveExtractor.extractTarArchive(localFile, rootfsDir, isXz = true, isGz = false)
                         uriLower.endsWith(".tar.gz") || uriLower.endsWith(".tgz") ->
-                            ArchiveExtractor.extractTarArchive(tempDownload, rootfsDir, isXz = false, isGz = true)
+                            ArchiveExtractor.extractTarArchive(localFile, rootfsDir, isXz = false, isGz = true)
                         else -> {
-                            FileInputStream(tempDownload).use { fis ->
+                            FileInputStream(localFile).use { fis ->
                                 ArchiveExtractor.extractTermuxBootstrapZip(fis, EnvPaths.prefixDir(context))
                             }
                         }
                     }
-                    if (rootfsDir.exists()) configureRootfsDns(rootfsDir)
-                    log("Imported $count files from local archive")
+                    localFile.delete()
+                    if (isRootfsInstalled(context)) {
+                        configureRootfs(context)
+                        provisionRootfsPackages(context)
+                    }
+                    log("Imported $count files from local archive.")
                 }
             }
 
-            tempDownload.delete()
             _installerState.value = InstallerState.Completed("Linux environment is ready")
             true
         } catch (e: Exception) {
-            tempDownload.delete()
             val msg = e.message ?: "Installation failed"
             log("Error: $msg")
             _installerState.value = InstallerState.Error(msg, canRetry = true)
@@ -198,90 +250,82 @@ object LinuxEnvironmentManager {
         }
     }
 
-    private fun configureRootfsDns(rootfsDir: File) {
-        val etcDir = File(rootfsDir, "etc")
-        if (!etcDir.exists()) etcDir.mkdirs()
-        val resolv = File(etcDir, "resolv.conf")
-        if (!resolv.exists()) {
-            resolv.writeText("nameserver 8.8.8.8\nnameserver 1.1.1.1\n")
+    fun configureRootfs(context: Context) {
+        val rootfs = EnvPaths.rootfsDir(context)
+        if (!rootfs.exists()) return
+        val etcDir = File(rootfs, "etc").apply { mkdirs() }
+        File(etcDir, "resolv.conf").writeText("nameserver 8.8.8.8\nnameserver 1.1.1.1\n")
+        val hosts = File(etcDir, "hosts")
+        if (!hosts.exists()) {
+            hosts.writeText("127.0.0.1 localhost\n::1 localhost\n")
         }
+        val tmp = File(rootfs, "tmp").apply { mkdirs() }
+        tmp.setReadable(true, false)
+        tmp.setWritable(true, false)
+        tmp.setExecutable(true, false)
+        log("Configured /etc/resolv.conf, /etc/hosts, and /tmp in rootfs.")
     }
 
-    private fun downloadFile(
-        url: String,
-        dest: File,
-        label: String,
-        expectedFallbackBytes: Long
-    ) {
-        if (dest.exists()) dest.delete()
-        log("Downloading $label from $url")
-        val request = Request.Builder()
-            .url(url)
-            .header("User-Agent", "AgyDock-Android/${Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64"}")
-            .build()
-
-        httpClient.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                error("Download failed (HTTP ${response.code}) for $label")
-            }
-            val body = response.body ?: error("Empty response body for $label")
-            val total = body.contentLength().takeIf { it > 0 } ?: expectedFallbackBytes
-            var downloaded = 0L
-            val startMs = System.currentTimeMillis()
-            var lastUiMs = startMs
-            val buffer = ByteArray(64 * 1024)
-
-            FileOutputStream(dest).use { out ->
-                body.byteStream().use { input ->
-                    var read: Int
-                    while (input.read(buffer).also { read = it } != -1) {
-                        out.write(buffer, 0, read)
-                        downloaded += read
-                        val now = System.currentTimeMillis()
-                        if (now - lastUiMs > 120) {
-                            val elapsedSec = ((now - startMs).coerceAtLeast(1)) / 1000.0
-                            val speedBytes = (downloaded / elapsedSec).toLong()
-                            val fraction = (downloaded.toFloat() / total.toFloat()).coerceIn(0.01f, 0.99f)
-                            _installerState.value = InstallerState.Downloading(
-                                label = label,
-                                bytesDownloaded = downloaded,
-                                totalBytes = total,
-                                progress = fraction,
-                                speedText = "${formatBytes(speedBytes)}/s"
-                            )
-                            lastUiMs = now
-                        }
-                    }
-                }
-            }
-            log("Downloaded $label (${formatBytes(downloaded)})")
+    private suspend fun provisionRootfsPackages(context: Context) {
+        val marker = File(EnvPaths.rootfsDir(context), ".agydock_provisioned_v1")
+        if (marker.exists()) {
+            log("Rootfs packages already provisioned.")
+            return
+        }
+        if (!isRootfsInstalled(context)) return
+        _installerState.value = InstallerState.InstallingAgy("Provisioning curl, git, nodejs, python3...", 0.92f)
+        val cmd = "export DEBIAN_FRONTEND=noninteractive && " +
+            "apt-get update -qq && " +
+            "apt-get install -y -qq curl git ca-certificates nodejs npm python3 build-essential openssh-client unzip"
+        val res = EnvRunner.exec(context, cmd, timeoutSeconds = 300, onLine = ::log)
+        if (res.exitCode == 0) {
+            marker.writeText("ok\n")
+            log("Provisioned base developer packages inside rootfs.")
+        } else {
+            log("Package provisioning exited ${res.exitCode} (continuing; can retry from Diagnostics).")
         }
     }
 
     suspend fun installAgyCli(context: Context): CommandResult = withContext(Dispatchers.IO) {
-        _installerState.value = InstallerState.InstallingAgy("Installing Node.js & agy CLI...", 0.3f)
+        _installerState.value = InstallerState.InstallingAgy("Checking agy installer URL...", 0.2f)
+        val urlReachable = runCatching {
+            val req = Request.Builder().url(AGY_INSTALLER_URL).head().build()
+            probeClient.newCall(req).execute().use { it.isSuccessful }
+        }.getOrDefault(false)
+        log("Installer URL reachable ($AGY_INSTALLER_URL): $urlReachable")
+
+        _installerState.value = InstallerState.InstallingAgy("Installing official agy CLI...", 0.5f)
         val cmd = buildString {
             append("export HOME=\"${EnvPaths.homeDir(context).absolutePath}\" && ")
             append("mkdir -p \"\$HOME/.local/bin\" && ")
-            append("if command -v apt-get >/dev/null 2>&1; then apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl bash git nodejs npm ca-certificates; fi && ")
-            append("curl -fsSL https://antigravity.google/cli/install.sh | bash && ")
+            append("curl -fsSL $AGY_INSTALLER_URL | bash && ")
             append("\"\$HOME/.local/bin/agy\" --version")
         }
-        val result = executeCommand(context, cmd, timeoutSeconds = 300) { line ->
-            log(line)
-        }
+        val result = EnvRunner.exec(context, cmd, timeoutSeconds = 300, onLine = ::log)
         if (result.exitCode == 0) {
             _installerState.value = InstallerState.Completed("agy installed: ${result.output.lines().lastOrNull().orEmpty()}")
         } else {
-            _installerState.value = InstallerState.Error("agy install failed (exit ${result.exitCode}): ${result.output.takeLast(300)}")
+            _installerState.value = InstallerState.Error(
+                "agy install failed (exit ${result.exitCode}): ${result.output.takeLast(300)}",
+                canRetry = true
+            )
         }
         result
+    }
+
+    suspend fun resetEnvironment(context: Context) = withContext(Dispatchers.IO) {
+        log("Resetting Linux environment...")
+        EnvPaths.prefixDir(context).deleteRecursively()
+        EnvPaths.rootfsDir(context).deleteRecursively()
+        EnvPaths.ensureBaseDirs(context)
+        _installerState.value = InstallerState.Idle
+        log("Environment cleared.")
     }
 
     suspend fun checkAgyVersion(context: Context): String? = withContext(Dispatchers.IO) {
         val agy = EnvPaths.agyBinary(context)
         if (!agy.exists()) return@withContext null
-        val res = executeCommand(context, "\"${agy.absolutePath}\" --version", timeoutSeconds = 15)
+        val res = EnvRunner.exec(context, "\"${agy.absolutePath}\" --version", timeoutSeconds = 15)
         if (res.exitCode == 0) {
             res.output.lineSequence()
                 .map { it.trim() }
@@ -291,69 +335,31 @@ object LinuxEnvironmentManager {
         }
     }
 
-    fun collectDiagnostics(context: Context, agyVersion: String?): EnvDiagnostics {
-        val path = buildPathEnv(context)
-        return EnvDiagnostics(
+    suspend fun collectDiagnostics(context: Context, agyVersion: String?): EnvDiagnostics = withContext(Dispatchers.IO) {
+        val dnsOk = runCatching { InetAddress.getByName("github.com").hostAddress != null }.getOrDefault(false)
+        EnvDiagnostics(
             arch = Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown",
+            androidVersion = "${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
             targetSdk = context.applicationInfo.targetSdkVersion,
+            freeSpaceMb = context.filesDir.usableSpace / (1024 * 1024),
             prefixExists = EnvPaths.prefixDir(context).exists(),
             rootfsExists = isRootfsInstalled(context),
             glibcPresent = File(EnvPaths.glibcDir(context), "lib/ld-linux-aarch64.so.1").exists() ||
                 File(EnvPaths.rootfsDir(context), "lib/aarch64-linux-gnu/libc.so.6").exists(),
             prootAvailable = EnvPaths.prootBinary(context) != null,
+            busyboxAvailable = EnvPaths.busyboxBinary(context) != null,
+            dnsOk = dnsOk,
             agyInstalled = isAgyInstalled(context),
             agyVersion = agyVersion,
-            pathEnv = path
+            pathEnv = EnvRunner.buildPathEnv(context)
         )
     }
 
-    fun buildPathEnv(context: Context): String {
-        val localBin = EnvPaths.localBinDir(context).absolutePath
-        val bin = EnvPaths.binDir(context).absolutePath
-        return "$localBin:$bin:$bin/applets:/usr/local/bin:/usr/bin:/bin:/system/bin"
-    }
+    fun buildProcessEnvironment(context: Context): Map<String, String> =
+        EnvRunner.buildProcessEnvironment(context)
 
-    fun buildProcessEnvironment(context: Context): Map<String, String> {
-        val prefix = EnvPaths.prefixDir(context).absolutePath
-        val home = EnvPaths.homeDir(context).absolutePath
-        val tmp = EnvPaths.tmpDir(context).absolutePath
-        return mapOf(
-            "PREFIX" to prefix,
-            "HOME" to home,
-            "PATH" to buildPathEnv(context),
-            "TMPDIR" to tmp,
-            "TERM" to "xterm-256color",
-            "LANG" to "en_US.UTF-8",
-            "LC_ALL" to "en_US.UTF-8"
-        )
-    }
-
-    fun resolveShellCommand(context: Context, command: String): List<String> {
-        val proot = EnvPaths.prootBinary(context)
-        val rootfs = EnvPaths.rootfsDir(context)
-        if (proot != null && isRootfsInstalled(context)) {
-            val home = EnvPaths.homeDir(context).absolutePath
-            return listOf(
-                proot.absolutePath,
-                "-0",
-                "-r", rootfs.absolutePath,
-                "-b", "/dev",
-                "-b", "/proc",
-                "-b", "/sys",
-                "-b", "$home:$home",
-                "-w", home,
-                "/bin/sh", "-c", command
-            )
-        }
-        val bash = File(EnvPaths.binDir(context), "bash")
-        val sh = File(EnvPaths.binDir(context), "sh")
-        val shell = when {
-            bash.exists() && bash.canExecute() -> bash.absolutePath
-            sh.exists() && sh.canExecute() -> sh.absolutePath
-            else -> "/system/bin/sh"
-        }
-        return listOf(shell, "-c", command)
-    }
+    fun resolveShellCommand(context: Context, command: String): List<String> =
+        EnvRunner.resolveShellCommand(context, command)
 
     suspend fun executeCommand(
         context: Context,
@@ -361,46 +367,5 @@ object LinuxEnvironmentManager {
         workingDir: File = EnvPaths.projectsDir(context),
         timeoutSeconds: Long = 60,
         onLine: ((String) -> Unit)? = null
-    ): CommandResult = withContext(Dispatchers.IO) {
-        EnvPaths.ensureBaseDirs(context)
-        val startMs = System.currentTimeMillis()
-        val pb = ProcessBuilder(resolveShellCommand(context, command))
-        if (workingDir.exists()) pb.directory(workingDir)
-        pb.environment().apply {
-            remove("LD_PRELOAD")
-            putAll(buildProcessEnvironment(context))
-        }
-        pb.redirectErrorStream(true)
-
-        try {
-            val process = pb.start()
-            val out = StringBuilder()
-            BufferedReader(InputStreamReader(process.inputStream, Charsets.UTF_8)).use { reader ->
-                var line: String?
-                while (reader.readLine().also { line = it } != null) {
-                    out.appendLine(line)
-                    onLine?.invoke(line!!)
-                }
-            }
-            val finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
-            val duration = System.currentTimeMillis() - startMs
-            if (!finished) {
-                process.destroyForcibly()
-                out.appendLine("[Timed out after ${timeoutSeconds}s]")
-                CommandResult(124, out.toString().trim(), duration)
-            } else {
-                CommandResult(process.exitValue(), out.toString().trim(), duration)
-            }
-        } catch (e: Exception) {
-            CommandResult(-1, e.message ?: "Execution error", System.currentTimeMillis() - startMs)
-        }
-    }
-
-    private fun formatBytes(bytes: Long): String {
-        if (bytes < 1024) return "$bytes B"
-        val kb = bytes / 1024.0
-        if (kb < 1024) return String.format(Locale.US, "%.1f KB", kb)
-        val mb = kb / 1024.0
-        return String.format(Locale.US, "%.1f MB", mb)
-    }
+    ): CommandResult = EnvRunner.exec(context, command, workingDir, emptyMap(), timeoutSeconds, onLine)
 }

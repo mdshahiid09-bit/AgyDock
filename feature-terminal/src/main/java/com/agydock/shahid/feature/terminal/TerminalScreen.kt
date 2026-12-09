@@ -3,6 +3,8 @@ package com.agydock.shahid.feature.terminal
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.ParcelFileDescriptor
+import android.view.KeyEvent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
@@ -50,104 +52,144 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.agydock.shahid.core.env.EnvPaths
-import com.agydock.shahid.core.env.LinuxEnvironmentManager
+import com.agydock.shahid.core.env.EnvRunner
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import java.io.BufferedReader
-import java.io.BufferedWriter
-import java.io.InputStreamReader
-import java.io.OutputStreamWriter
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.util.UUID
 
 class TerminalTabSession(
     val id: String = UUID.randomUUID().toString(),
     val title: String,
-    private val context: Context
+    private val context: Context,
+    private val projectDir: File
 ) {
-    val lines = mutableStateListOf<String>()
-    private var process: Process? = null
-    private var writer: BufferedWriter? = null
+    val screen = AnsiScreenBuffer()
+    val renderTick = mutableIntStateOf(0)
 
-    fun start(scope: kotlinx.coroutines.CoroutineScope) {
-        if (process != null) return
+    private var pid: Int = -1
+    private var pfd: ParcelFileDescriptor? = null
+    private var outStream: FileOutputStream? = null
+    private var currentRows = 24
+    private var currentCols = 80
+
+    fun start(scope: CoroutineScope) {
+        if (pid > 0) return
         scope.launch(Dispatchers.IO) {
             try {
-                val cmd = LinuxEnvironmentManager.resolveShellCommand(context, "exec sh -i")
-                val pb = ProcessBuilder(cmd)
-                pb.directory(EnvPaths.projectsDir(context))
-                pb.environment().apply {
-                    remove("LD_PRELOAD")
-                    putAll(LinuxEnvironmentManager.buildProcessEnvironment(context))
-                }
-                pb.redirectErrorStream(true)
-                val proc = pb.start()
-                process = proc
-                writer = BufferedWriter(OutputStreamWriter(proc.outputStream, Charsets.UTF_8))
-                lines.add("AgyDock shell ready (${EnvPaths.projectsDir(context).absolutePath})")
+                EnvPaths.ensureBaseDirs(context)
+                val cwd = if (projectDir.exists()) projectDir else EnvPaths.projectsDir(context)
+                val cmd = EnvRunner.resolveShellCommand(context, "exec bash -l || exec sh -l || exec sh")
+                val envMap = EnvRunner.buildProcessEnvironment(context)
+                val envArr = envMap.entries.map { "${it.key}=${it.value}" }.toTypedArray()
 
-                BufferedReader(InputStreamReader(proc.inputStream, Charsets.UTF_8)).use { reader ->
-                    var line: String?
-                    while (reader.readLine().also { line = it } != null) {
-                        lines.add(line!!)
-                        if (lines.size > 1000) lines.removeAt(0)
+                val pair = PtyBridge.createPtyProcess(
+                    cmd = cmd.toTypedArray(),
+                    cwd = cwd.absolutePath,
+                    envp = envArr,
+                    rows = currentRows,
+                    cols = currentCols
+                )
+                pid = pair[0]
+                val fd = pair[1]
+                if (pid <= 0 || fd < 0) {
+                    screen.feed("Failed to spawn PTY (pid=$pid, fd=$fd)\r\n")
+                    renderTick.intValue++
+                    return@launch
+                }
+
+                val wrapped = PtyBridge.wrapFd(fd)
+                pfd = wrapped
+                outStream = FileOutputStream(wrapped.fileDescriptor)
+                val inStream = FileInputStream(wrapped.fileDescriptor)
+                val buf = ByteArray(8192)
+                var read: Int
+                while (inStream.read(buf).also { read = it } > 0) {
+                    val chunk = String(buf, 0, read, Charsets.UTF_8)
+                    screen.feed(chunk)
+                    withContext(Dispatchers.Main) {
+                        renderTick.intValue++
                     }
                 }
+                val exit = PtyBridge.waitForExit(pid)
+                screen.feed("\r\n[Process exited ($exit)]\r\n")
+                withContext(Dispatchers.Main) { renderTick.intValue++ }
             } catch (e: Exception) {
-                lines.add("Shell error: ${e.message}")
+                screen.feed("\r\n[PTY error: ${e.message}]\r\n")
+                withContext(Dispatchers.Main) { renderTick.intValue++ }
             }
         }
     }
 
-    fun sendInput(text: String) {
-        lines.add("$ $text")
-        runCatching {
-            writer?.apply {
-                write(text)
-                write("\n")
-                flush()
-            }
+    fun resize(rows: Int, cols: Int) {
+        if (rows == currentRows && cols == currentCols) return
+        currentRows = rows.coerceAtLeast(4)
+        currentCols = cols.coerceAtLeast(10)
+        screen.resize(currentRows, currentCols)
+        pfd?.fd?.let { fd ->
+            runCatching { PtyBridge.resizePty(fd, currentRows, currentCols) }
         }
+        renderTick.intValue++
     }
 
-    fun sendRawByte(seq: String) {
+    fun writeBytes(text: String) {
         runCatching {
-            writer?.apply {
-                write(seq)
-                flush()
-            }
+            outStream?.write(text.toByteArray(Charsets.UTF_8))
+            outStream?.flush()
         }
     }
 
     fun close() {
-        runCatching { process?.destroyForcibly() }
-        process = null
-        writer = null
+        val fd = pfd?.fd ?: -1
+        if (pid > 0) {
+            runCatching { PtyBridge.killPtyProcess(pid, fd) }
+        }
+        runCatching { pfd?.close() }
+        pid = -1
+        pfd = null
+        outStream = null
     }
 }
 
 @Composable
 fun TerminalScreen(
     useTermuxStyle: Boolean = false,
+    projectDir: File? = null,
+    initialFontSizeSp: Float = 13f,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
     val tabs = remember { mutableStateListOf<TerminalTabSession>() }
     var selectedIdx by remember { mutableIntStateOf(0) }
-    var fontSizeSp by remember { mutableFloatStateOf(13f) }
+    var fontSizeSp by remember(initialFontSizeSp) { mutableFloatStateOf(initialFontSizeSp) }
     var commandInput by remember { mutableStateOf("") }
     var ctrlActive by remember { mutableStateOf(false) }
+    var altActive by remember { mutableStateOf(false) }
+
+    val baseDir = remember(projectDir) {
+        (projectDir ?: EnvPaths.projectsDir(context)).apply { if (!exists()) mkdirs() }
+    }
 
     LaunchedEffect(Unit) {
         if (tabs.isEmpty()) {
-            val first = TerminalTabSession(title = "Shell 1", context = context)
+            val first = TerminalTabSession(title = "Shell 1", context = context, projectDir = baseDir)
             first.start(scope)
             tabs.add(first)
         }
@@ -161,7 +203,32 @@ fun TerminalScreen(
     val bgColor = if (useTermuxStyle) Color(0xFF121212) else MaterialTheme.colorScheme.surface
     val fgColor = if (useTermuxStyle) Color(0xFFE8EAED) else MaterialTheme.colorScheme.onSurface
 
-    Column(modifier = modifier.fillMaxSize()) {
+    val tick = activeTab?.renderTick?.intValue ?: 0
+    val renderedLines: List<AnnotatedString> = remember(tick, fgColor, activeTab) {
+        activeTab?.screen?.renderLines(fgColor) ?: emptyList()
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .onPreviewKeyEvent { ev ->
+                if (ev.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) {
+                    when (ev.nativeKeyEvent.keyCode) {
+                        KeyEvent.KEYCODE_VOLUME_UP -> {
+                            ctrlActive = !ctrlActive
+                            true
+                        }
+                        KeyEvent.KEYCODE_VOLUME_DOWN -> {
+                            altActive = !altActive
+                            true
+                        }
+                        else -> false
+                    }
+                } else {
+                    false
+                }
+            }
+    ) {
         // Tab bar
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -200,7 +267,7 @@ fun TerminalScreen(
             }
             IconButton(
                 onClick = {
-                    val next = TerminalTabSession(title = "Shell ${tabs.size + 1}", context = context)
+                    val next = TerminalTabSession(title = "Shell ${tabs.size + 1}", context = context, projectDir = baseDir)
                     next.start(scope)
                     tabs.add(next)
                     selectedIdx = tabs.lastIndex
@@ -211,7 +278,7 @@ fun TerminalScreen(
             IconButton(
                 onClick = {
                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    val text = activeTab?.lines?.joinToString("\n").orEmpty()
+                    val text = activeTab?.screen?.plainText().orEmpty()
                     cm.setPrimaryClip(ClipData.newPlainText("Terminal", text))
                 }
             ) {
@@ -221,18 +288,17 @@ fun TerminalScreen(
                 onClick = {
                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                     val clip = cm.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
-                    if (clip.isNotEmpty()) commandInput += clip
+                    if (clip.isNotEmpty()) activeTab?.writeBytes(clip)
                 }
             ) {
                 Icon(Icons.Outlined.ContentPaste, contentDescription = "Paste")
             }
         }
 
-        // Terminal output area with pinch-zoom
+        // Terminal PTY viewport with resize + pinch-zoom
         val listState = rememberLazyListState()
-        LaunchedEffect(activeTab?.lines?.size) {
-            val count = activeTab?.lines?.size ?: 0
-            if (count > 0) listState.animateScrollToItem(count - 1)
+        LaunchedEffect(renderedLines.size) {
+            if (renderedLines.isNotEmpty()) listState.animateScrollToItem(renderedLines.lastIndex)
         }
 
         SelectionContainer(
@@ -240,6 +306,13 @@ fun TerminalScreen(
                 .weight(1f)
                 .fillMaxWidth()
                 .background(bgColor)
+                .onSizeChanged { size ->
+                    val charW = with(density) { (fontSizeSp * 0.6f).sp.toPx() }.coerceAtLeast(6f)
+                    val charH = with(density) { (fontSizeSp * 1.35f).sp.toPx() }.coerceAtLeast(10f)
+                    val cols = (size.width / charW).toInt().coerceIn(20, 200)
+                    val rows = (size.height / charH).toInt().coerceIn(6, 100)
+                    activeTab?.resize(rows, cols)
+                }
                 .pointerInput(Unit) {
                     detectTransformGestures { _, _, zoom, _ ->
                         fontSizeSp = (fontSizeSp * zoom).coerceIn(9f, 24f)
@@ -250,9 +323,9 @@ fun TerminalScreen(
                 state = listState,
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(10.dp)
+                    .padding(8.dp)
             ) {
-                items(activeTab?.lines ?: emptyList()) { line ->
+                items(renderedLines) { line ->
                     Text(
                         text = line,
                         color = fgColor,
@@ -264,7 +337,7 @@ fun TerminalScreen(
             }
         }
 
-        // Extra key bar (Ctrl, Esc, Tab, arrows, symbols)
+        // Extra key bar (Ctrl, Alt, Esc, Tab, arrows, symbols)
         Surface(tonalElevation = 2.dp, modifier = Modifier.fillMaxWidth()) {
             Row(
                 modifier = Modifier
@@ -274,6 +347,7 @@ fun TerminalScreen(
             ) {
                 val keys = listOf(
                     "CTRL" to null,
+                    "ALT" to null,
                     "ESC" to "\u001B",
                     "TAB" to "\t",
                     "←" to "\u001B[D",
@@ -282,35 +356,35 @@ fun TerminalScreen(
                     "→" to "\u001B[C",
                     "|" to "|",
                     "/" to "/",
+                    "-" to "-",
                     "~" to "~",
                     "CTRL+C" to "\u0003"
                 )
                 keys.forEach { (label, seq) ->
                     FilledTonalButton(
                         onClick = {
-                            if (label == "CTRL") {
-                                ctrlActive = !ctrlActive
-                            } else if (seq != null) {
-                                if (seq.length == 1 && seq[0] in listOf('|', '/', '~')) {
-                                    commandInput += seq
-                                } else {
-                                    activeTab?.sendRawByte(seq)
+                            when (label) {
+                                "CTRL" -> ctrlActive = !ctrlActive
+                                "ALT" -> altActive = !altActive
+                                else -> if (seq != null) {
+                                    activeTab?.writeBytes(seq)
                                 }
                             }
                         },
                         modifier = Modifier.height(34.dp)
                     ) {
-                        Text(
-                            text = if (label == "CTRL" && ctrlActive) "CTRL*" else label,
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace
-                        )
+                        val display = when {
+                            label == "CTRL" && ctrlActive -> "CTRL*"
+                            label == "ALT" && altActive -> "ALT*"
+                            else -> label
+                        }
+                        Text(display, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
                     }
                 }
             }
         }
 
-        // Command input bar
+        // Input bar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -321,37 +395,36 @@ fun TerminalScreen(
             OutlinedTextField(
                 value = commandInput,
                 onValueChange = { value ->
-                    if (ctrlActive && value.length == 1) {
+                    if ((ctrlActive || altActive) && value.length == 1) {
                         val ch = value.lowercase()[0]
-                        if (ch in 'a'..'z') {
-                            activeTab?.sendRawByte((ch.code - 'a'.code + 1).toChar().toString())
+                        if (ctrlActive && ch in 'a'..'z') {
+                            activeTab?.writeBytes((ch.code - 'a'.code + 1).toChar().toString())
+                        } else if (altActive) {
+                            activeTab?.writeBytes("\u001B$ch")
                         }
                         ctrlActive = false
+                        altActive = false
                         commandInput = ""
                     } else {
                         commandInput = value
                     }
                 },
-                placeholder = { Text("Enter shell command...") },
+                placeholder = { Text("Send command to PTY...") },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                 keyboardActions = KeyboardActions(onSend = {
-                    if (commandInput.isNotBlank()) {
-                        activeTab?.sendInput(commandInput)
-                        commandInput = ""
-                    }
+                    activeTab?.writeBytes("$commandInput\n")
+                    commandInput = ""
                 }),
                 modifier = Modifier.weight(1f)
             )
             FilledTonalButton(
                 onClick = {
-                    if (commandInput.isNotBlank()) {
-                        activeTab?.sendInput(commandInput)
-                        commandInput = ""
-                    }
+                    activeTab?.writeBytes("$commandInput\n")
+                    commandInput = ""
                 }
             ) {
-                Text("Run")
+                Text("Send")
             }
         }
     }

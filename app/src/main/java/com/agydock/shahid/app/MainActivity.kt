@@ -78,6 +78,7 @@ private fun AgyDockRootScreen() {
     }
     var showEnvSetupOverlay by remember { mutableStateOf(false) }
     var useTermuxTerminalUi by remember { mutableStateOf(prefs.getBoolean("termux_ui", false)) }
+    var terminalFontSize by remember { mutableStateOf(prefs.getFloat("term_font_sp", 13f)) }
     var activeProjectDir by remember {
         mutableStateOf(prefs.getString("project_dir", EnvPaths.projectsDir(context).absolutePath)!!)
     }
@@ -123,7 +124,12 @@ private fun AgyDockRootScreen() {
         when (selectedTab) {
             MainTab.Chat -> ChatScreen(currentProjectPath = activeProjectDir, modifier = modifier)
             MainTab.Editor -> EditorScreen(projectDir = File(activeProjectDir), modifier = modifier)
-            MainTab.Terminal -> TerminalScreen(useTermuxStyle = useTermuxTerminalUi, modifier = modifier)
+            MainTab.Terminal -> TerminalScreen(
+                useTermuxStyle = useTermuxTerminalUi,
+                projectDir = File(activeProjectDir),
+                initialFontSizeSp = terminalFontSize,
+                modifier = modifier
+            )
             MainTab.Browser -> BrowserScreen(modifier = modifier)
             MainTab.Usage -> UsageScreen(
                 onSignInClick = {
@@ -140,6 +146,16 @@ private fun AgyDockRootScreen() {
                 onToggleTerminalUi = { enabled ->
                     useTermuxTerminalUi = enabled
                     prefs.edit().putBoolean("termux_ui", enabled).apply()
+                },
+                terminalFontSize = terminalFontSize,
+                onTerminalFontSizeChange = { size ->
+                    terminalFontSize = size
+                    prefs.edit().putFloat("term_font_sp", size).apply()
+                },
+                activeProjectDir = activeProjectDir,
+                onProjectChanged = { newDir ->
+                    activeProjectDir = newDir
+                    prefs.edit().putString("project_dir", newDir).apply()
                 },
                 onOpenEnvSetup = { showEnvSetupOverlay = true },
                 modifier = modifier

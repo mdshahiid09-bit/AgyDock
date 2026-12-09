@@ -1,5 +1,8 @@
 package com.agydock.shahid.core.env
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -21,6 +24,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -83,12 +87,11 @@ fun EnvSetupScreen(
     ) {
         Text("Linux Environment Setup", style = MaterialTheme.typography.headlineSmall)
         Text(
-            "AgyDock runs the official Antigravity CLI (agy) inside an on-device Linux environment.",
+            "AgyDock runs the official Antigravity CLI (agy) inside an on-device Ubuntu arm64 environment under proot.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
 
-        // Progress / Status Card
         if (state !is InstallerState.Idle) {
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -99,7 +102,10 @@ fun EnvSetupScreen(
                         is InstallerState.Downloading -> {
                             Text("Downloading ${s.label}", style = MaterialTheme.typography.titleSmall)
                             LinearProgressIndicator(progress = { s.progress }, modifier = Modifier.fillMaxWidth())
-                            Text("${s.speedText} • ${(s.progress * 100).toInt()}%", style = MaterialTheme.typography.bodySmall)
+                            Text(
+                                "${s.speedText} • ${(s.progress * 100).toInt()}% (${ResumableDownloader.formatBytes(s.bytesDownloaded)} / ${ResumableDownloader.formatBytes(s.totalBytes)})",
+                                style = MaterialTheme.typography.bodySmall
+                            )
                         }
                         is InstallerState.Extracting -> {
                             Text(s.label, style = MaterialTheme.typography.titleSmall)
@@ -126,6 +132,14 @@ fun EnvSetupScreen(
                                 OutlinedButton(onClick = { showDiagnostics = true }) {
                                     Text("Diagnostics")
                                 }
+                                OutlinedButton(
+                                    onClick = {
+                                        scope.launch { LinuxEnvironmentManager.installAgyCli(context) }
+                                    },
+                                    enabled = !isBusy
+                                ) {
+                                    Text("Retry agy")
+                                }
                             }
                         }
                         InstallerState.Idle -> Unit
@@ -134,7 +148,6 @@ fun EnvSetupScreen(
             }
         }
 
-        // Option A: Auto-download Full
         SetupOptionCard(
             title = EnvInstallOption.AutoFull.title,
             subtitle = EnvInstallOption.AutoFull.subtitle,
@@ -151,7 +164,6 @@ fun EnvSetupScreen(
             }
         )
 
-        // Option B: Local archive
         SetupOptionCard(
             title = "Pick Local Archive",
             subtitle = "Choose a rootfs .zip, .tar.gz, or .tar.xz from device storage",
@@ -162,7 +174,6 @@ fun EnvSetupScreen(
             }
         )
 
-        // Option C: Minimal Bootstrap
         SetupOptionCard(
             title = EnvInstallOption.MinimalBootstrap.title,
             subtitle = EnvInstallOption.MinimalBootstrap.subtitle,
@@ -183,8 +194,14 @@ fun EnvSetupScreen(
             OutlinedButton(onClick = { showDiagnostics = true }) {
                 Text("Diagnostics")
             }
+            OutlinedButton(
+                onClick = { scope.launch { LinuxEnvironmentManager.resetEnvironment(context) } },
+                enabled = !isBusy
+            ) {
+                Text("Reset Env")
+            }
             OutlinedButton(onClick = onSetupComplete) {
-                Text("Skip for now")
+                Text("Skip")
             }
         }
 
@@ -196,7 +213,7 @@ fun EnvSetupScreen(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
             ) {
                 Text(
-                    text = logs.takeLast(30).joinToString("\n"),
+                    text = logs.takeLast(40).joinToString("\n"),
                     fontFamily = FontFamily.Monospace,
                     style = MaterialTheme.typography.labelSmall,
                     modifier = Modifier.padding(12.dp)
@@ -233,7 +250,12 @@ fun DiagnosticsScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val diag = remember(agyVersion) { LinuxEnvironmentManager.collectDiagnostics(context, agyVersion) }
+    val scope = rememberCoroutineScope()
+    var diag by remember { mutableStateOf<EnvDiagnostics?>(null) }
+
+    LaunchedEffect(agyVersion) {
+        diag = LinuxEnvironmentManager.collectDiagnostics(context, agyVersion)
+    }
 
     Column(
         modifier = modifier
@@ -243,30 +265,38 @@ fun DiagnosticsScreen(
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Text("Environment Diagnostics", style = MaterialTheme.typography.headlineSmall)
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("Architecture: ${diag.arch}", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
-                Text("targetSdk: ${diag.targetSdk}", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
-                Text("Prefix dir: ${diag.prefixExists}", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
-                Text("Rootfs installed: ${diag.rootfsExists}", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
-                Text("glibc present: ${diag.glibcPresent}", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
-                Text("proot available: ${diag.prootAvailable}", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
-                Text("agy binary: ${diag.agyInstalled} (${diag.agyVersion ?: "not verified"})", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
-                Text("PATH: ${diag.pathEnv}", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.labelSmall)
+        diag?.let { d ->
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("Architecture: ${d.arch}", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                    Text("Android: ${d.androidVersion} | targetSdk: ${d.targetSdk}", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                    Text("Free Space: ${d.freeSpaceMb} MB", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                    Text("Prefix: ${d.prefixExists} | Rootfs: ${d.rootfsExists} | glibc: ${d.glibcPresent}", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                    Text("proot: ${d.prootAvailable} | busybox: ${d.busyboxAvailable} | DNS: ${d.dnsOk}", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                    Text("agy: ${d.agyInstalled} (${d.agyVersion ?: "not verified"})", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                }
             }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = {
+                val report = diag?.toShareableReport(logs) ?: logs.takeLast(200).joinToString("\n")
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("AgyDock Diagnostics", report))
+            }) { Text("Copy Report") }
+            OutlinedButton(onClick = {
+                scope.launch { LinuxEnvironmentManager.resetEnvironment(context) }
+            }) { Text("Reset Env") }
+            OutlinedButton(onClick = onBack) { Text("Back") }
         }
         if (logs.isNotEmpty()) {
             Card(modifier = Modifier.fillMaxWidth()) {
                 Text(
-                    text = logs.takeLast(50).joinToString("\n"),
+                    text = logs.takeLast(200).joinToString("\n"),
                     fontFamily = FontFamily.Monospace,
                     style = MaterialTheme.typography.labelSmall,
                     modifier = Modifier.padding(12.dp)
                 )
             }
-        }
-        Button(onClick = onBack) {
-            Text("Back")
         }
     }
 }

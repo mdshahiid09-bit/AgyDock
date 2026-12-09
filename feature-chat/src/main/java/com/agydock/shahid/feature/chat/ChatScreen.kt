@@ -1,5 +1,8 @@
 package com.agydock.shahid.feature.chat
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -22,6 +25,8 @@ import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.outlined.AddComment
 import androidx.compose.material.icons.outlined.AttachFile
 import androidx.compose.material.icons.outlined.Build
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
@@ -37,6 +42,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -55,14 +61,9 @@ import com.agydock.shahid.core.agy.AgyCliClient
 import com.agydock.shahid.core.agy.AgyDefaults
 import com.agydock.shahid.core.agy.AgyModelInfo
 import com.agydock.shahid.core.agy.AgyService
+import com.agydock.shahid.core.agy.ChatSessionStore
 import com.agydock.shahid.core.agy.ChatStreamEvent
-import java.util.UUID
-
-data class ChatSessionSummary(
-    val id: String = UUID.randomUUID().toString(),
-    val title: String,
-    val conversationId: String? = null
-)
+import com.agydock.shahid.core.agy.PersistedChatSession
 
 @Composable
 fun ChatScreen(
@@ -77,13 +78,11 @@ fun ChatScreen(
     val activeConvId by AgyService.activeConversationId.collectAsState()
 
     var models by remember { mutableStateOf(AgyDefaults.fallbackModels) }
-    var selectedModel by remember { mutableStateOf<AgyModelInfo>(AgyDefaults.fallbackModels.first()) }
+    var selectedModel by remember { mutableStateOf(AgyDefaults.fallbackModels.first()) }
     var showModelMenu by remember { mutableStateOf(false) }
 
-    val sessions = remember {
-        mutableStateListOf(ChatSessionSummary(title = "Chat 1"))
-    }
-    var activeSessionIdx by remember { mutableStateOf(0) }
+    val savedSessions = remember { mutableStateListOf<PersistedChatSession>() }
+    var activeSessionId by remember { mutableStateOf(AgyService.activeSessionId) }
     var input by remember { mutableStateOf("") }
     val attachments = remember { mutableStateListOf<Uri>() }
 
@@ -94,11 +93,24 @@ fun ChatScreen(
     }
 
     LaunchedEffect(Unit) {
+        savedSessions.clear()
+        savedSessions.addAll(ChatSessionStore.listSessions(context))
+        if (events.isEmpty() && savedSessions.isNotEmpty()) {
+            val latest = savedSessions.first()
+            AgyService.loadSession(latest)
+            activeSessionId = latest.id
+        }
         models = AgyCliClient.fetchModels(context)
         if (models.isNotEmpty()) selectedModel = models.first()
     }
 
-    // Permission approval dialog
+    LaunchedEffect(isRunning) {
+        if (!isRunning) {
+            savedSessions.clear()
+            savedSessions.addAll(ChatSessionStore.listSessions(context))
+        }
+    }
+
     val pending = pendingPermissions.firstOrNull()
     if (pending != null) {
         AlertDialog(
@@ -133,17 +145,31 @@ fun ChatScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            sessions.forEachIndexed { idx, s ->
+            savedSessions.forEach { s ->
                 FilterChip(
-                    selected = idx == activeSessionIdx,
-                    onClick = { activeSessionIdx = idx },
-                    label = { Text(s.title) }
+                    selected = s.id == activeSessionId,
+                    onClick = {
+                        AgyService.loadSession(s)
+                        activeSessionId = s.id
+                    },
+                    label = { Text(s.title) },
+                    trailingIcon = {
+                        IconButton(onClick = {
+                            ChatSessionStore.deleteSession(context, s.id)
+                            savedSessions.remove(s)
+                            if (activeSessionId == s.id) {
+                                AgyService.clearSession()
+                                activeSessionId = AgyService.activeSessionId
+                            }
+                        }) {
+                            Icon(Icons.Outlined.Delete, contentDescription = "Delete chat")
+                        }
+                    }
                 )
             }
             IconButton(onClick = {
                 AgyService.clearSession()
-                sessions.add(ChatSessionSummary(title = "Chat ${sessions.size + 1}"))
-                activeSessionIdx = sessions.lastIndex
+                activeSessionId = AgyService.activeSessionId
             }) {
                 Icon(Icons.Outlined.AddComment, contentDescription = "New chat")
             }
@@ -180,7 +206,6 @@ fun ChatScreen(
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
         }
 
-        // Messages list
         LazyColumn(
             state = listState,
             modifier = Modifier
@@ -204,7 +229,6 @@ fun ChatScreen(
             }
         }
 
-        // Slash command quick bar
         Row(
             modifier = Modifier
                 .horizontalScroll(rememberScrollState())
@@ -225,7 +249,6 @@ fun ChatScreen(
             }
         }
 
-        // Attachments strip
         if (attachments.isNotEmpty()) {
             Row(
                 modifier = Modifier
@@ -242,7 +265,6 @@ fun ChatScreen(
             }
         }
 
-        // Prompt input row
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -300,6 +322,7 @@ fun ChatScreen(
 
 @Composable
 private fun ChatEventCard(event: ChatStreamEvent) {
+    val context = LocalContext.current
     val container = when (event.role) {
         "user" -> MaterialTheme.colorScheme.primaryContainer
         "tool" -> MaterialTheme.colorScheme.secondaryContainer
@@ -310,7 +333,7 @@ private fun ChatEventCard(event: ChatStreamEvent) {
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = container)
     ) {
-        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             if (event.role == "tool") {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Icon(Icons.Outlined.Build, contentDescription = null)
@@ -326,9 +349,62 @@ private fun ChatEventCard(event: ChatStreamEvent) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
+
             if (event.text.isNotBlank()) {
-                Text(text = event.text, style = MaterialTheme.typography.bodyMedium)
+                val segments = remember(event.text) { splitMarkdownCodeBlocks(event.text) }
+                segments.forEach { (isCode, segmentText) ->
+                    if (isCode) {
+                        Surface(
+                            tonalElevation = 3.dp,
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(8.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("Code", style = MaterialTheme.typography.labelSmall)
+                                    IconButton(onClick = {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        cm.setPrimaryClip(ClipData.newPlainText("Code", segmentText))
+                                    }) {
+                                        Icon(Icons.Outlined.ContentCopy, contentDescription = "Copy code")
+                                    }
+                                }
+                                Text(
+                                    text = segmentText,
+                                    fontFamily = FontFamily.Monospace,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.horizontalScroll(rememberScrollState())
+                                )
+                            }
+                        }
+                    } else {
+                        Text(text = segmentText, style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
             }
         }
     }
+}
+
+private fun splitMarkdownCodeBlocks(text: String): List<Pair<Boolean, String>> {
+    val out = mutableListOf<Pair<Boolean, String>>()
+    val regex = Regex("```[a-zA-Z0-9_-]*\\n([\\s\\S]*?)```")
+    var last = 0
+    for (match in regex.findAll(text)) {
+        if (match.range.first > last) {
+            val plain = text.substring(last, match.range.first).trim()
+            if (plain.isNotEmpty()) out.add(false to plain)
+        }
+        out.add(true to match.groupValues[1].trimEnd())
+        last = match.range.last + 1
+    }
+    if (last < text.length) {
+        val tail = text.substring(last).trim()
+        if (tail.isNotEmpty()) out.add(false to tail)
+    }
+    return out
 }

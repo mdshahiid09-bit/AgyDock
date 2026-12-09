@@ -264,4 +264,34 @@ object AgyCliClient {
         )
         res.exitCode == 0
     }
+
+    suspend fun setMcpServerEnabled(context: Context, name: String, enabled: Boolean): Boolean =
+        withContext(Dispatchers.IO) {
+            val agy = EnvPaths.agyBinary(context)
+            if (!agy.exists()) return@withContext false
+            val action = if (enabled) "enable" else "disable"
+            val safeName = name.replace("\"", "\\\"")
+            val res = LinuxEnvironmentManager.executeCommand(
+                context,
+                "\"${agy.absolutePath}\" mcp $action \"$safeName\"",
+                timeoutSeconds = 15
+            )
+            res.exitCode == 0
+        }
+
+    suspend fun testMcpServer(context: Context, server: McpServerConfig): String = withContext(Dispatchers.IO) {
+        if (server.type == "url" && server.target.startsWith("http")) {
+            return@withContext runCatching {
+                val client = okhttp3.OkHttpClient()
+                val req = okhttp3.Request.Builder().url(server.target).head().build()
+                client.newCall(req).execute().use { resp ->
+                    "HTTP ${resp.code} (${if (resp.isSuccessful) "reachable" else "error"})"
+                }
+            }.getOrElse { "Unreachable: ${it.message}" }
+        }
+        val bin = server.target.split(Regex("\\s+")).firstOrNull().orEmpty()
+        if (bin.isBlank()) return@withContext "Empty command"
+        val res = LinuxEnvironmentManager.executeCommand(context, "command -v \"$bin\"", timeoutSeconds = 10)
+        if (res.exitCode == 0) "Command found: ${res.output}" else "Command not found: $bin"
+    }
 }

@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -17,11 +16,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.NoteAdd
+import androidx.compose.material.icons.automirrored.outlined.Redo
+import androidx.compose.material.icons.automirrored.outlined.Undo
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Folder
-import androidx.compose.material.icons.outlined.NoteAdd
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.UnfoldLess
 import androidx.compose.material.icons.outlined.UnfoldMore
 import androidx.compose.material3.AlertDialog
@@ -56,20 +58,27 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.OffsetMapping
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.agydock.shahid.core.agy.SecurePrefs
 import com.agydock.shahid.core.env.EnvPaths
-import com.agydock.shahid.core.env.LinuxEnvironmentManager
+import com.agydock.shahid.core.env.EnvRunner
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
 
+private const val MAX_EDITOR_BYTES = 1_500_000L
+
 data class OpenEditorTab(
     val file: File,
     val content: String,
-    val isSaved: Boolean = true
+    val isSaved: Boolean = true,
+    val isTooLarge: Boolean = false,
+    val undoStack: List<String> = emptyList(),
+    val redoStack: List<String> = emptyList()
 )
 
 private val KEYWORDS = setOf(
@@ -83,15 +92,12 @@ private class SimpleSyntaxTransformation : VisualTransformation {
         val src = text.text
         val highlighted = buildAnnotatedString {
             append(src)
-            // Comments
             Regex("//.*|#.*").findAll(src).forEach { m ->
                 addStyle(SpanStyle(color = Color(0xFF5F6368)), m.range.first, m.range.last + 1)
             }
-            // Strings
             Regex("\"([^\"\\\\]|\\\\.)*\"").findAll(src).forEach { m ->
                 addStyle(SpanStyle(color = Color(0xFF137333)), m.range.first, m.range.last + 1)
             }
-            // Keywords
             Regex("\\b[a-zA-Z_][a-zA-Z0-9_]*\\b").findAll(src).forEach { m ->
                 if (m.value in KEYWORDS) {
                     addStyle(SpanStyle(color = Color(0xFF1A73E8)), m.range.first, m.range.last + 1)
@@ -120,12 +126,20 @@ fun EditorScreen(
     var showTree by remember { mutableStateOf(true) }
     var foldBraces by remember { mutableStateOf(false) }
 
+    var showSearch by remember { mutableStateOf(false) }
+    var findQuery by remember { mutableStateOf("") }
+    var replaceQuery by remember { mutableStateOf("") }
+
     var showNewFileDialog by remember { mutableStateOf(false) }
     var newFileName by remember { mutableStateOf("") }
 
     var showGitDialog by remember { mutableStateOf(false) }
     var gitOutput by remember { mutableStateOf("") }
     var commitMessage by remember { mutableStateOf("") }
+    var cloneUrl by remember { mutableStateOf("") }
+    var gitPat by remember {
+        mutableStateOf(runCatching { SecurePrefs.get(context).getString("github_pat", "") ?: "" }.getOrDefault(""))
+    }
 
     fun refreshTree() {
         files = currentDir.listFiles()
@@ -133,14 +147,25 @@ fun EditorScreen(
             ?: emptyList()
     }
 
+    fun updateActiveContent(newText: String) {
+        val tab = tabs.getOrNull(selectedTabIdx) ?: return
+        if (tab.isTooLarge || newText == tab.content) return
+        val newUndo = (tab.undoStack + tab.content).takeLast(30)
+        tabs[selectedTabIdx] = tab.copy(
+            content = newText,
+            isSaved = false,
+            undoStack = newUndo,
+            redoStack = emptyList()
+        )
+    }
+
     LaunchedEffect(currentDir) { refreshTree() }
 
     val activeTab = tabs.getOrNull(selectedTabIdx)
 
-    // Debounced autosave
     LaunchedEffect(activeTab?.content, activeTab?.file) {
         val tab = activeTab ?: return@LaunchedEffect
-        if (!tab.isSaved) {
+        if (!tab.isSaved && !tab.isTooLarge) {
             delay(800)
             runCatching { tab.file.writeText(tab.content) }
             val idx = tabs.indexOfFirst { it.file == tab.file }
@@ -186,22 +211,28 @@ fun EditorScreen(
             onDismissRequest = { showGitDialog = false },
             title = { Text("Git Integration") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         OutlinedButton(onClick = {
-                            scope.launch {
-                                gitOutput = LinuxEnvironmentManager.executeCommand(context, "git status", rootDir).output
-                            }
+                            scope.launch { gitOutput = EnvRunner.exec(context, "git init", rootDir).output }
+                        }) { Text("Init") }
+                        OutlinedButton(onClick = {
+                            scope.launch { gitOutput = EnvRunner.exec(context, "git status -sb", rootDir).output }
                         }) { Text("Status") }
                         OutlinedButton(onClick = {
-                            scope.launch {
-                                gitOutput = LinuxEnvironmentManager.executeCommand(context, "git pull", rootDir).output
-                            }
+                            scope.launch { gitOutput = EnvRunner.exec(context, "git diff --stat", rootDir).output.ifBlank { "No unstaged diff." } }
+                        }) { Text("Diff") }
+                        OutlinedButton(onClick = {
+                            scope.launch { gitOutput = EnvRunner.exec(context, "git pull", rootDir).output }
                         }) { Text("Pull") }
                         OutlinedButton(onClick = {
-                            scope.launch {
-                                gitOutput = LinuxEnvironmentManager.executeCommand(context, "git push", rootDir).output
-                            }
+                            scope.launch { gitOutput = EnvRunner.exec(context, "git push", rootDir).output }
                         }) { Text("Push") }
                     }
                     OutlinedTextField(
@@ -214,18 +245,47 @@ fun EditorScreen(
                     Button(onClick = {
                         val msg = commitMessage.trim().ifEmpty { "Update from AgyDock" }.replace("\"", "\\\"")
                         scope.launch {
-                            gitOutput = LinuxEnvironmentManager.executeCommand(
-                                context,
-                                "git add -A && git commit -m \"$msg\"",
-                                rootDir
-                            ).output
+                            gitOutput = EnvRunner.exec(context, "git add -A && git commit -m \"$msg\"", rootDir).output
                             commitMessage = ""
                         }
-                    }) { Text("Commit All") }
+                    }) { Text("Add & Commit") }
+
+                    OutlinedTextField(
+                        value = gitPat,
+                        onValueChange = {
+                            gitPat = it
+                            runCatching { SecurePrefs.get(context).edit().putString("github_pat", it.trim()).apply() }
+                        },
+                        label = { Text("GitHub PAT (Keystore-encrypted)") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = cloneUrl,
+                        onValueChange = { cloneUrl = it },
+                        label = { Text("Clone HTTPS URL") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedButton(onClick = {
+                        val url = cloneUrl.trim()
+                        if (url.startsWith("https://")) {
+                            val authedUrl = if (gitPat.isNotBlank() && !url.contains("@")) {
+                                url.replaceFirst("https://", "https://${gitPat.trim()}@")
+                            } else url
+                            scope.launch {
+                                val res = EnvRunner.exec(context, "git clone \"$authedUrl\"", rootDir.parentFile ?: rootDir)
+                                gitOutput = res.output.replace(gitPat.trim(), "***")
+                                refreshTree()
+                            }
+                        }
+                    }) { Text("Clone Repo") }
+
                     if (gitOutput.isNotBlank()) {
                         Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
                             Text(
-                                text = gitOutput.takeLast(1200),
+                                text = gitOutput.takeLast(1500),
                                 fontFamily = FontFamily.Monospace,
                                 style = MaterialTheme.typography.labelSmall,
                                 modifier = Modifier.padding(8.dp)
@@ -247,14 +307,14 @@ fun EditorScreen(
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState())
                 .padding(horizontal = 8.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             OutlinedButton(onClick = { showTree = !showTree }) {
-                Text(if (showTree) "Hide Tree" else "Show Tree")
+                Text(if (showTree) "Hide Tree" else "Tree")
             }
             IconButton(onClick = { showNewFileDialog = true }) {
-                Icon(Icons.Outlined.NoteAdd, contentDescription = "New file")
+                Icon(Icons.AutoMirrored.Outlined.NoteAdd, contentDescription = "New file")
             }
             IconButton(onClick = {
                 val folder = File(currentDir, "folder_${System.currentTimeMillis() % 1000}")
@@ -262,6 +322,35 @@ fun EditorScreen(
                 refreshTree()
             }) {
                 Icon(Icons.Outlined.CreateNewFolder, contentDescription = "New folder")
+            }
+            IconButton(
+                onClick = {
+                    val tab = activeTab ?: return@IconButton
+                    val prev = tab.undoStack.lastOrNull() ?: return@IconButton
+                    tabs[selectedTabIdx] = tab.copy(
+                        content = prev,
+                        isSaved = false,
+                        undoStack = tab.undoStack.dropLast(1),
+                        redoStack = tab.redoStack + tab.content
+                    )
+                },
+                enabled = activeTab?.undoStack?.isNotEmpty() == true
+            ) { Icon(Icons.AutoMirrored.Outlined.Undo, contentDescription = "Undo") }
+            IconButton(
+                onClick = {
+                    val tab = activeTab ?: return@IconButton
+                    val next = tab.redoStack.lastOrNull() ?: return@IconButton
+                    tabs[selectedTabIdx] = tab.copy(
+                        content = next,
+                        isSaved = false,
+                        undoStack = tab.undoStack + tab.content,
+                        redoStack = tab.redoStack.dropLast(1)
+                    )
+                },
+                enabled = activeTab?.redoStack?.isNotEmpty() == true
+            ) { Icon(Icons.AutoMirrored.Outlined.Redo, contentDescription = "Redo") }
+            IconButton(onClick = { showSearch = !showSearch }) {
+                Icon(Icons.Outlined.Search, contentDescription = "Find & Replace")
             }
             IconButton(onClick = { foldBraces = !foldBraces }) {
                 Icon(
@@ -272,19 +361,46 @@ fun EditorScreen(
             OutlinedButton(onClick = {
                 showGitDialog = true
                 scope.launch {
-                    gitOutput = LinuxEnvironmentManager.executeCommand(context, "git status -sb", rootDir).output
+                    gitOutput = EnvRunner.exec(context, "git status -sb", rootDir).output
                 }
-            }) {
-                Text("Git")
+            }) { Text("Git") }
+        }
+
+        if (showSearch && activeTab != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = findQuery,
+                    onValueChange = { findQuery = it },
+                    placeholder = { Text("Find") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedTextField(
+                    value = replaceQuery,
+                    onValueChange = { replaceQuery = it },
+                    placeholder = { Text("Replace") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedButton(onClick = {
+                    if (findQuery.isNotEmpty()) {
+                        updateActiveContent(activeTab.content.replace(findQuery, replaceQuery))
+                    }
+                }) { Text("All") }
             }
         }
 
-        // Open file tabs
         if (tabs.isNotEmpty()) {
             ScrollableTabRow(selectedTabIndex = selectedTabIdx.coerceIn(0, tabs.lastIndex)) {
                 tabs.forEachIndexed { idx, tab ->
                     Tab(
-                        selected = idx == selectedTabIdx,
+                        selected = idx == selectedIdxSafe(selectedTabIdx, tabs.size),
                         onClick = { selectedTabIdx = idx },
                         text = {
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -336,8 +452,13 @@ fun EditorScreen(
                                         if (existing >= 0) {
                                             selectedTabIdx = existing
                                         } else {
-                                            val text = runCatching { f.readText() }.getOrDefault("")
-                                            tabs.add(OpenEditorTab(f, text))
+                                            val tooLarge = f.length() > MAX_EDITOR_BYTES
+                                            val text = if (tooLarge) {
+                                                "File too large for in-app editor (${f.length() / 1024} KB). Open in Terminal."
+                                            } else {
+                                                runCatching { f.readText() }.getOrDefault("")
+                                            }
+                                            tabs.add(OpenEditorTab(f, text, isTooLarge = tooLarge))
                                             selectedTabIdx = tabs.lastIndex
                                         }
                                     }
@@ -356,7 +477,6 @@ fun EditorScreen(
                 }
             }
 
-            // Code editor area
             Column(
                 modifier = Modifier
                     .weight(1f)
@@ -364,27 +484,26 @@ fun EditorScreen(
                     .verticalScroll(rememberScrollState())
                     .padding(10.dp)
             ) {
-                if (activeTab == null) {
-                    Text(
+                when {
+                    activeTab == null -> Text(
                         "Select or create a file to start editing.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                } else if (foldBraces) {
-                    val folded = remember(activeTab.content) {
-                        activeTab.content.replace(Regex("\\{[^{}]*\\}", RegexOption.DOT_MATCHES_ALL), "{ ... }")
-                    }
-                    Text(
-                        text = folded,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 13.sp
+                    activeTab.isTooLarge -> Text(
+                        activeTab.content,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error
                     )
-                } else {
-                    BasicTextField(
+                    foldBraces -> {
+                        val folded = remember(activeTab.content) {
+                            activeTab.content.replace(Regex("\\{[^{}]*\\}", RegexOption.DOT_MATCHES_ALL), "{ ... }")
+                        }
+                        Text(text = folded, fontFamily = FontFamily.Monospace, fontSize = 13.sp)
+                    }
+                    else -> BasicTextField(
                         value = activeTab.content,
-                        onValueChange = { updated ->
-                            tabs[selectedTabIdx] = activeTab.copy(content = updated, isSaved = false)
-                        },
+                        onValueChange = ::updateActiveContent,
                         textStyle = TextStyle(
                             fontFamily = FontFamily.Monospace,
                             fontSize = 13.sp,
@@ -398,3 +517,6 @@ fun EditorScreen(
         }
     }
 }
+
+private fun selectedIdxSafe(idx: Int, size: Int): Int =
+    if (size <= 0) 0 else idx.coerceIn(0, size - 1)

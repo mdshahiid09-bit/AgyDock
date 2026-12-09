@@ -25,10 +25,39 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Accept Android SDK licenses
+      - name: Accept Android SDK licenses & install NDK/CMake
         run: |
           SDK_MANAGER=$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | head -n 1)
           yes | "$SDK_MANAGER" --licenses > /dev/null || true
+          "$SDK_MANAGER" "ndk;27.2.12479018" "cmake;3.22.1"
+
+      - name: Fetch proot & busybox native libs (arm64-v8a)
+        run: |
+          mkdir -p core-env/src/main/jniLibs/arm64-v8a /tmp/nativedeps
+          cd /tmp/nativedeps
+
+          # 1. Alpine static busybox
+          ALPINE_INDEX="https://dl-cdn.alpinelinux.org/alpine/latest-stable/main/aarch64"
+          curl -fsSL "$ALPINE_INDEX/APKINDEX.tar.gz" | tar -xzO APKINDEX > APKINDEX
+          BB_VER=$(awk '/^P:busybox-static$/{f=1} f && /^V:/{print substr($0,3); exit}' APKINDEX)
+          curl -fsSL "$ALPINE_INDEX/busybox-static-${BB_VER}.apk" -o bb.apk
+          tar -xzf bb.apk bin/busybox.static
+          cp bin/busybox.static "$GITHUB_WORKSPACE/core-env/src/main/jniLibs/arm64-v8a/libbusybox.so"
+
+          # 2. Termux proot + libtalloc + libandroid-shmem
+          TERMUX_REPO="https://packages.termux.dev/apt/termux-main"
+          curl -fsSL "$TERMUX_REPO/dists/stable/main/binary-aarch64/Packages" > Packages
+          for pkg in proot libtalloc libandroid-shmem; do
+            FILE_PATH=$(awk -v p="$pkg" '$0 == "Package: " p {f=1} f && /^Filename:/{print $2; exit}' Packages)
+            curl -fsSL "$TERMUX_REPO/$FILE_PATH" -o "${pkg}.deb"
+            mkdir -p "extract_${pkg}"
+            dpkg-deb -x "${pkg}.deb" "extract_${pkg}"
+          done
+          cp extract_proot/data/data/com.termux/files/usr/bin/proot "$GITHUB_WORKSPACE/core-env/src/main/jniLibs/arm64-v8a/libproot.so"
+          cp extract_libtalloc/data/data/com.termux/files/usr/lib/libtalloc.so.2* "$GITHUB_WORKSPACE/core-env/src/main/jniLibs/arm64-v8a/libtalloc.so.2"
+          cp extract_libandroid-shmem/data/data/com.termux/files/usr/lib/libandroid-shmem.so "$GITHUB_WORKSPACE/core-env/src/main/jniLibs/arm64-v8a/libandroid-shmem.so"
+          chmod 755 "$GITHUB_WORKSPACE/core-env/src/main/jniLibs/arm64-v8a/"*
+          ls -lh "$GITHUB_WORKSPACE/core-env/src/main/jniLibs/arm64-v8a/"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -42,8 +71,8 @@ jobs:
           fi
           chmod +x gradlew
 
-      - name: Run unit tests
-        run: ./gradlew testDebugUnitTest
+      - name: Run unit tests & lint
+        run: ./gradlew testDebugUnitTest lintDebug
 
       - name: Build Debug APK
         run: ./gradlew assembleDebug
@@ -54,8 +83,7 @@ jobs:
           name: AgyDock-debug-${{ github.sha }}
           path: app/build/outputs/apk/debug/*.apk
 
-      - name: Build & Release Signed APK (tags v*)
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Build Release APK (R8 check)
         env:
           RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -70,17 +98,18 @@ jobs:
               -PreleaseKeyAlias="$KEY_ALIAS" \
               -PreleaseKeyPassword="$KEY_PASSWORD"
           else
-            echo "RELEASE_KEYSTORE_BASE64 not set; building unsigned release APK"
             ./gradlew assembleRelease
           fi
+          mkdir -p release_out
+          cp app/build/outputs/apk/release/*.apk release_out/
+          cp app/build/outputs/apk/debug/*.apk release_out/
+          (cd release_out && sha256sum *.apk > SHA256SUMS.txt)
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: |
-            app/build/outputs/apk/release/*.apk
-            app/build/outputs/apk/debug/*.apk
+          files: release_out/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

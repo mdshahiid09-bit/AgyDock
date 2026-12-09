@@ -142,6 +142,7 @@ class AgyService : Service() {
                 _isRunning.value = false
                 activeProcess = null
                 activeWriter = null
+                persistActiveSession()
                 updateNotification(
                     if (code == 0) "Task completed" else "Task finished (exit $code)",
                     ongoing = false
@@ -263,6 +264,30 @@ class AgyService : Service() {
         nm.notify(NOTIFICATION_ID, buildNotification(text, ongoing))
     }
 
+    private fun persistActiveSession() {
+        val sid = activeSessionId
+        val msgs = _events.value.map {
+            PersistedChatMessage(
+                id = it.id,
+                role = it.role,
+                text = it.text,
+                toolName = it.toolName,
+                toolStatus = it.toolStatus
+            )
+        }
+        val title = msgs.firstOrNull { it.role == "user" }?.text?.take(28)?.ifBlank { "Chat" } ?: "Chat"
+        ChatSessionStore.saveSession(
+            this,
+            PersistedChatSession(
+                id = sid,
+                title = title,
+                conversationId = _activeConversationId.value,
+                updatedAtMs = System.currentTimeMillis(),
+                messages = msgs
+            )
+        )
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
@@ -297,6 +322,9 @@ class AgyService : Service() {
         private val _activeConversationId = MutableStateFlow<String?>(null)
         val activeConversationId: StateFlow<String?> = _activeConversationId.asStateFlow()
 
+        @Volatile
+        var activeSessionId: String = UUID.randomUUID().toString()
+
         private val _tokenUsage = MutableStateFlow(TokenUsageSummary())
         val tokenUsage: StateFlow<TokenUsageSummary> = _tokenUsage.asStateFlow()
 
@@ -325,9 +353,35 @@ class AgyService : Service() {
         }
 
         fun clearSession() {
+            activeSessionId = UUID.randomUUID().toString()
             _events.value = emptyList()
             _activeConversationId.value = null
             _tokenUsage.value = TokenUsageSummary()
+        }
+
+        fun loadSession(session: PersistedChatSession) {
+            activeSessionId = session.id
+            _activeConversationId.value = session.conversationId
+            _events.value = session.messages.map {
+                ChatStreamEvent(
+                    id = it.id,
+                    role = it.role,
+                    text = it.text,
+                    toolName = it.toolName,
+                    toolStatus = it.toolStatus,
+                    isStreaming = false
+                )
+            }
+        }
+
+        fun sendStdin(line: String) {
+            runCatching {
+                activeWriter?.apply {
+                    write(line)
+                    write("\n")
+                    flush()
+                }
+            }
         }
 
         fun resolvePermission(id: String, approved: Boolean) {

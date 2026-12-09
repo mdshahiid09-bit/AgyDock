@@ -14,3 +14,4 @@ google-services.json
 ref-scratch/
 *.apk
 *.aab
+core-env/src/main/jniLibs/
