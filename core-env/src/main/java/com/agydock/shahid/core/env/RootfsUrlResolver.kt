@@ -2,10 +2,14 @@ package com.agydock.shahid.core.env
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import org.json.JSONArray
-import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 data class ResolvedArtifact(
@@ -20,6 +24,8 @@ data class ResolvedArtifact(
  * at runtime with HEAD verification and ordered fallback mirrors.
  */
 object RootfsUrlResolver {
+
+    private val jsonParser = Json { ignoreUnknownKeys = true; isLenient = true }
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
@@ -52,9 +58,9 @@ object RootfsUrlResolver {
             runCatching {
                 val body = httpGetText("https://api.github.com/repos/termux/termux-packages/releases?per_page=5")
                 if (body != null) {
-                    val arr = JSONArray(body)
-                    for (i in 0 until arr.length()) {
-                        extractTermuxAssetFromReleaseJson(arr.getJSONObject(i).toString(), arch)?.let {
+                    val arr = jsonParser.parseToJsonElement(body).jsonArray
+                    for (elem in arr) {
+                        extractTermuxAssetFromReleaseJson(elem.toString(), arch)?.let {
                             candidates.add(it)
                         }
                     }
@@ -126,14 +132,14 @@ object RootfsUrlResolver {
     }
 
     internal fun extractTermuxAssetFromReleaseJson(jsonStr: String, arch: String): ResolvedArtifact? {
-        val obj = JSONObject(jsonStr)
-        val assets = obj.optJSONArray("assets") ?: return null
+        val obj = jsonParser.parseToJsonElement(jsonStr).jsonObject
+        val assets = obj["assets"]?.jsonArray ?: return null
         val targetName = "bootstrap-$arch.zip"
-        for (i in 0 until assets.length()) {
-            val asset = assets.optJSONObject(i) ?: continue
-            if (asset.optString("name") == targetName) {
-                val url = asset.optString("browser_download_url")
-                val size = asset.optLong("size", -1L)
+        for (elem in assets) {
+            val asset = runCatching { elem.jsonObject }.getOrNull() ?: continue
+            if (asset["name"]?.jsonPrimitive?.contentOrNull == targetName) {
+                val url = asset["browser_download_url"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val size = asset["size"]?.jsonPrimitive?.longOrNull ?: -1L
                 if (url.isNotBlank()) {
                     return ResolvedArtifact(
                         url = url,
