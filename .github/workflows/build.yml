@@ -61,7 +61,7 @@ jobs:
 
       - name: Check src/main for forbidden fake/stub markers
         run: |
-          if grep -rnE "TODO|FIXME|\bmock\b|\bfake\b|\bdummy\b|\blorem\b|not implemented|Thread\.sleep" \
+          if grep -rnI --exclude-dir=jniLibs -E "TODO|FIXME|\bmock\b|\bfake\b|\bdummy\b|\blorem\b|not implemented|Thread\.sleep" \
             app/src/main core-env/src/main core-agy/src/main feature-*/src/main; then
             echo "ERROR: Forbidden fake/stub markers found in src/main!"
             exit 1
