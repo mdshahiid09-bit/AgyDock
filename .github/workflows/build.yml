@@ -54,6 +54,8 @@ jobs:
             dpkg-deb -x "${pkg}.deb" "extract_${pkg}"
           done
           cp -L extract_proot/data/data/com.termux/files/usr/bin/proot "$GITHUB_WORKSPACE/core-env/src/main/jniLibs/arm64-v8a/libproot.so"
+          cp -L extract_proot/data/data/com.termux/files/usr/libexec/proot/loader "$GITHUB_WORKSPACE/core-env/src/main/jniLibs/arm64-v8a/libproot_loader.so"
+          cp -L extract_proot/data/data/com.termux/files/usr/libexec/proot/loader32 "$GITHUB_WORKSPACE/core-env/src/main/jniLibs/arm64-v8a/libproot_loader32.so"
           cp -L extract_libtalloc/data/data/com.termux/files/usr/lib/libtalloc.so.2 "$GITHUB_WORKSPACE/core-env/src/main/jniLibs/arm64-v8a/libtalloc.so"
           cp -L extract_libandroid-shmem/data/data/com.termux/files/usr/lib/libandroid-shmem.so "$GITHUB_WORKSPACE/core-env/src/main/jniLibs/arm64-v8a/libandroid-shmem.so"
           chmod 755 "$GITHUB_WORKSPACE/core-env/src/main/jniLibs/arm64-v8a/"*

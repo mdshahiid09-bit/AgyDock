@@ -140,12 +140,12 @@ object ArchiveExtractor {
     }
 
     private fun safeResolve(root: File, relative: String): File {
-        val resolved = File(root, relative).canonicalFile
-        val rootCanon = root.canonicalFile
-        require(resolved.path.startsWith(rootCanon.path)) {
+        val rootNorm = root.toPath().toAbsolutePath().normalize()
+        val resolved = rootNorm.resolve(relative).normalize()
+        require(resolved.startsWith(rootNorm)) {
             "Blocked path traversal entry: $relative"
         }
-        return resolved
+        return resolved.toFile()
     }
 
     private fun isExecutablePath(name: String): Boolean {
