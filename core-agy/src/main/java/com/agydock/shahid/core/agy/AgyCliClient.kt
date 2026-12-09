@@ -5,7 +5,12 @@ import com.agydock.shahid.core.env.EnvPaths
 import com.agydock.shahid.core.env.LinuxEnvironmentManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.util.concurrent.TimeUnit
@@ -17,6 +22,7 @@ import java.util.concurrent.TimeUnit
 object AgyCliClient {
 
     private const val USAGE_CACHE_MS = 3 * 60 * 1000L
+    private val jsonParser = Json { ignoreUnknownKeys = true; isLenient = true }
 
     @Volatile
     private var cachedUsage: UsageReport? = null
@@ -91,7 +97,7 @@ object AgyCliClient {
         if (lower.contains("not signed in") ||
             lower.contains("sign in") ||
             lower.contains("unauthorized") ||
-            lower.contains("oauth") && exitCode != 0
+            (lower.contains("oauth") && exitCode != 0)
         ) {
             return UsageReport(
                 groups = emptyList(),
@@ -114,10 +120,10 @@ object AgyCliClient {
         }
 
         return try {
-            val root = JSONObject(rawOutput.substring(jsonStart))
-            val status = root.optString("status", "")
+            val root = jsonParser.parseToJsonElement(rawOutput.substring(jsonStart)).jsonObject
+            val status = root["status"]?.jsonPrimitive?.contentOrNull.orEmpty()
             if (status.equals("ERROR", ignoreCase = true) || status.equals("UNAUTHENTICATED", ignoreCase = true)) {
-                val msg = root.optString("response", "Authentication required")
+                val msg = root["response"]?.jsonPrimitive?.contentOrNull ?: "Authentication required"
                 return UsageReport(
                     groups = emptyList(),
                     description = "",
@@ -127,40 +133,28 @@ object AgyCliClient {
                 )
             }
 
-            val data = root.optJSONObject("command")?.optJSONObject("data")
-            val desc = data?.optString("description", "") ?: ""
-            val groupsJson = data?.optJSONArray("groups")
-            val groups = mutableListOf<UsageGroup>()
-
-            if (groupsJson != null) {
-                for (i in 0 until groupsJson.length()) {
-                    val g = groupsJson.optJSONObject(i) ?: continue
-                    val bucketsJson = g.optJSONArray("buckets")
-                    val buckets = mutableListOf<UsageBucket>()
-                    if (bucketsJson != null) {
-                        for (j in 0 until bucketsJson.length()) {
-                            val b = bucketsJson.optJSONObject(j) ?: continue
-                            buckets.add(
-                                UsageBucket(
-                                    id = b.optString("id", ""),
-                                    name = b.optString("name", ""),
-                                    description = b.optString("description", ""),
-                                    window = b.optString("window", ""),
-                                    remainingFraction = b.optDouble("remaining_fraction", 0.0),
-                                    resetTimeIso = b.optString("reset_time", "")
-                                )
-                            )
-                        }
-                    }
-                    groups.add(
-                        UsageGroup(
-                            name = g.optString("name", "Models"),
-                            description = g.optString("description", ""),
-                            buckets = buckets
-                        )
+            val data = root["command"]?.jsonObject?.get("data")?.jsonObject
+            val desc = data?.get("description")?.jsonPrimitive?.contentOrNull.orEmpty()
+            val groupsJson = data?.get("groups")?.jsonArray
+            val groups = groupsJson?.mapNotNull { gElem ->
+                val g = runCatching { gElem.jsonObject }.getOrNull() ?: return@mapNotNull null
+                val buckets = g["buckets"]?.jsonArray?.mapNotNull { bElem ->
+                    val b = runCatching { bElem.jsonObject }.getOrNull() ?: return@mapNotNull null
+                    UsageBucket(
+                        id = b["id"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                        name = b["name"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                        description = b["description"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                        window = b["window"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                        remainingFraction = b["remaining_fraction"]?.jsonPrimitive?.doubleOrNull ?: 0.0,
+                        resetTimeIso = b["reset_time"]?.jsonPrimitive?.contentOrNull.orEmpty()
                     )
-                }
-            }
+                }.orEmpty()
+                UsageGroup(
+                    name = g["name"]?.jsonPrimitive?.contentOrNull ?: "Models",
+                    description = g["description"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    buckets = buckets
+                )
+            }.orEmpty()
 
             UsageReport(groups = groups, description = desc, fetchedAtMs = nowMs)
         } catch (e: Exception) {

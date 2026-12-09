@@ -20,7 +20,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import org.json.JSONObject
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import java.io.BufferedReader
 import java.io.BufferedWriter
 import java.io.File
@@ -163,53 +167,59 @@ class AgyService : Service() {
         }
 
         try {
-            val json = JSONObject(line)
-            val convId = json.optString("conversation_id", "")
+            val json = Json { ignoreUnknownKeys = true; isLenient = true }
+                .parseToJsonElement(line).jsonObject
+            val convId = json["conversation_id"]?.jsonPrimitive?.contentOrNull.orEmpty()
             if (convId.isNotBlank()) _activeConversationId.value = convId
 
-            val type = json.optString("type", "")
+            val type = json["type"]?.jsonPrimitive?.contentOrNull.orEmpty()
             when {
-                type == "assistant" || json.has("delta") || json.has("text") -> {
-                    val chunk = json.optString("delta", json.optString("text", ""))
+                type == "assistant" || json.containsKey("delta") || json.containsKey("text") -> {
+                    val chunk = json["delta"]?.jsonPrimitive?.contentOrNull
+                        ?: json["text"]?.jsonPrimitive?.contentOrNull.orEmpty()
                     if (chunk.isNotEmpty()) {
                         textBuffer.append(chunk)
                         upsertAssistantMessage(assistantId, textBuffer.toString(), isStreaming = true)
                     }
                 }
                 type == "tool_use" || type == "tool_call" -> {
-                    val toolName = json.optString("name", json.optString("tool", "tool"))
-                    val status = json.optString("status", "RUNNING")
+                    val toolName = json["name"]?.jsonPrimitive?.contentOrNull
+                        ?: json["tool"]?.jsonPrimitive?.contentOrNull ?: "tool"
+                    val status = json["status"]?.jsonPrimitive?.contentOrNull ?: "RUNNING"
+                    val inputText = json["input"]?.jsonPrimitive?.contentOrNull
+                        ?: json["summary"]?.jsonPrimitive?.contentOrNull.orEmpty()
                     _events.value = _events.value + ChatStreamEvent(
                         role = "tool",
-                        text = json.optString("input", json.optString("summary", "")),
+                        text = inputText,
                         toolName = toolName,
                         toolStatus = status
                     )
                 }
                 type == "permission_request" -> {
                     val req = PendingPermissionRequest(
-                        id = json.optString("id", UUID.randomUUID().toString()),
-                        toolName = json.optString("tool", "Tool"),
-                        summary = json.optString("summary", json.optString("description", line)),
+                        id = json["id"]?.jsonPrimitive?.contentOrNull ?: UUID.randomUUID().toString(),
+                        toolName = json["tool"]?.jsonPrimitive?.contentOrNull ?: "Tool",
+                        summary = json["summary"]?.jsonPrimitive?.contentOrNull
+                            ?: json["description"]?.jsonPrimitive?.contentOrNull ?: line,
                         rawJson = line
                     )
                     _pendingPermissions.value = _pendingPermissions.value + req
                 }
-                json.has("response") -> {
-                    val resp = json.optString("response", "")
+                json.containsKey("response") -> {
+                    val resp = json["response"]?.jsonPrimitive?.contentOrNull.orEmpty()
                     if (resp.isNotEmpty()) {
                         upsertAssistantMessage(assistantId, resp, isStreaming = false)
                     }
                 }
             }
 
-            json.optJSONObject("usage")?.let { u ->
+            json["usage"]?.jsonObject?.let { u ->
                 _tokenUsage.value = TokenUsageSummary(
-                    inputTokens = u.optLong("input_tokens", 0L),
-                    outputTokens = u.optLong("output_tokens", 0L),
-                    thinkingTokens = u.optLong("thinking_tokens", 0L),
-                    cacheReadTokens = u.optLong("cache_read_tokens", 0L),
-                    totalTokens = u.optLong("total_tokens", 0L)
+                    inputTokens = u["input_tokens"]?.jsonPrimitive?.longOrNull ?: 0L,
+                    outputTokens = u["output_tokens"]?.jsonPrimitive?.longOrNull ?: 0L,
+                    thinkingTokens = u["thinking_tokens"]?.jsonPrimitive?.longOrNull ?: 0L,
+                    cacheReadTokens = u["cache_read_tokens"]?.jsonPrimitive?.longOrNull ?: 0L,
+                    totalTokens = u["total_tokens"]?.jsonPrimitive?.longOrNull ?: 0L
                 )
             }
         } catch (_: Exception) {
