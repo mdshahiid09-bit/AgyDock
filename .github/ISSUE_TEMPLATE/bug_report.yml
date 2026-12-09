@@ -1,0 +1,30 @@
+name: Bug Report
+description: Report a bug or crash in AgyDock
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Device & Android Version
+      placeholder: e.g. Pixel 8, Android 15 (arm64-v8a)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: AgyDock & agy Version
+      placeholder: e.g. AgyDock v0.1.0, agy 1.x.x
+  - type: textarea
+    id: logs
+    attributes:
+      label: Diagnostics / Logs
+      description: Paste output from the AgyDock Diagnostics screen if available.
+      render: shell

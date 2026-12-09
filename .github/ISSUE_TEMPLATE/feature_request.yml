@@ -1,0 +1,12 @@
+name: Feature Request
+description: Suggest a new feature or improvement for AgyDock
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Feature summary
+      description: Describe what you would like AgyDock to do and why it helps.
+    validations:
+      required: true
