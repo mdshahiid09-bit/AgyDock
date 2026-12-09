@@ -273,11 +273,17 @@ object LinuxEnvironmentManager {
             return
         }
         if (!isRootfsInstalled(context)) return
-        _installerState.value = InstallerState.InstallingAgy("Provisioning curl, git, nodejs, python3...", 0.92f)
+        _installerState.value = InstallerState.InstallingAgy("Updating apt package index...", 0.91f)
         val cmd = "export DEBIAN_FRONTEND=noninteractive && " +
-            "apt-get update -qq && " +
-            "apt-get install -y -qq curl git ca-certificates nodejs npm python3 build-essential openssh-client unzip"
-        val res = EnvRunner.exec(context, cmd, timeoutSeconds = 300, onLine = ::log)
+            "apt-get -o APT::Sandbox::User=root update && " +
+            "apt-get -o APT::Sandbox::User=root install -y --no-install-recommends " +
+            "curl git ca-certificates nodejs npm python3 openssh-client unzip"
+        val res = EnvRunner.exec(context, cmd, timeoutSeconds = 600) { line ->
+            log(line)
+            if (line.isNotBlank()) {
+                _installerState.value = InstallerState.InstallingAgy(line.take(90), 0.94f)
+            }
+        }
         if (res.exitCode == 0) {
             marker.writeText("ok\n")
             log("Provisioned base developer packages inside rootfs.")

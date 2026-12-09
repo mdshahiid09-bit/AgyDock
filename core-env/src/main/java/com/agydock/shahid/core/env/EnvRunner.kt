@@ -133,6 +133,7 @@ object EnvRunner {
 
         try {
             val process = pb.start()
+            runCatching { process.outputStream.close() }
             val out = StringBuilder()
             BufferedReader(InputStreamReader(process.inputStream, Charsets.UTF_8)).use { reader ->
                 var line: String?
