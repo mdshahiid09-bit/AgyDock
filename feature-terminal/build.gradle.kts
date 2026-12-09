@@ -7,6 +7,7 @@ plugins {
 android {
     namespace = "com.agydock.shahid.feature.terminal"
     compileSdk = 35
+    ndkVersion = "27.2.12479018"
     defaultConfig {
         minSdk = 26
         ndk {
