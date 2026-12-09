@@ -307,9 +307,9 @@ fun SettingsScreen(
                     val apkUrl = updateInfo?.takeIf { it.isNewer }?.apkDownloadUrl
                     if (apkUrl != null) {
                         Button(onClick = {
-                            updateStatus = "Downloading APK..."
+                            updateStatus = "Downloading & verifying APK..."
                             scope.launch {
-                                AppUpdater.downloadAndInstallApk(context, apkUrl).onFailure {
+                                AppUpdater.downloadAndInstallApk(context, apkUrl, updateInfo?.expectedSha256).onFailure {
                                     updateStatus = "Install failed: ${it.message}"
                                 }
                             }

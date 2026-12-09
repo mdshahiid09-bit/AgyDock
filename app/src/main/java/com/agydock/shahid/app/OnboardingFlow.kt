@@ -55,6 +55,7 @@ fun OnboardingFlow(
     val scope = rememberCoroutineScope()
     var step by remember { mutableIntStateOf(0) }
     var models by remember { mutableStateOf(AgyDefaults.fallbackModels) }
+    var isOfflineModels by remember { mutableStateOf(true) }
     var selectedModel by remember { mutableStateOf(AgyDefaults.fallbackModels.first().id) }
     var projectName by remember { mutableStateOf("my-first-app") }
     var loginStatus by remember { mutableStateOf<String?>(null) }
@@ -147,7 +148,9 @@ fun OnboardingFlow(
         }
         3 -> {
             LaunchedEffect(Unit) {
-                models = AgyCliClient.fetchModels(context)
+                val res = AgyCliClient.fetchModels(context)
+                models = res.models
+                isOfflineModels = res.isOfflineFallback
                 if (models.isNotEmpty()) selectedModel = models.first().id
             }
             Column(
@@ -158,7 +161,10 @@ fun OnboardingFlow(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text("Choose Agent & Model", style = MaterialTheme.typography.headlineSmall)
-                Text("Agent: Antigravity (agy)", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    if (isOfflineModels) "Agent: Antigravity (agy) — offline fallback model list" else "Agent: Antigravity (agy)",
+                    style = MaterialTheme.typography.titleMedium
+                )
                 models.forEach { m: AgyModelInfo ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         RadioButton(selected = selectedModel == m.id, onClick = { selectedModel = m.id })

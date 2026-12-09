@@ -31,19 +31,23 @@ object AgyCliClient {
         cachedUsage = null
     }
 
-    suspend fun fetchModels(context: Context): List<AgyModelInfo> = withContext(Dispatchers.IO) {
+    suspend fun fetchModels(context: Context): ModelsResult = withContext(Dispatchers.IO) {
         val agy = EnvPaths.agyBinary(context)
-        if (!agy.exists()) return@withContext AgyDefaults.fallbackModels
+        if (!agy.exists()) return@withContext ModelsResult(AgyDefaults.fallbackModels, isOfflineFallback = true)
 
         val result = LinuxEnvironmentManager.executeCommand(
             context = context,
             command = "\"${agy.absolutePath}\" models",
             timeoutSeconds = 20
         )
-        if (result.exitCode != 0) return@withContext AgyDefaults.fallbackModels
+        if (result.exitCode != 0) return@withContext ModelsResult(AgyDefaults.fallbackModels, isOfflineFallback = true)
 
         val parsed = parseModelsOutput(result.output)
-        parsed.ifEmpty { AgyDefaults.fallbackModels }
+        if (parsed.isEmpty()) {
+            ModelsResult(AgyDefaults.fallbackModels, isOfflineFallback = true)
+        } else {
+            ModelsResult(parsed, isOfflineFallback = false)
+        }
     }
 
     internal fun parseModelsOutput(output: String): List<AgyModelInfo> {

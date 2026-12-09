@@ -26,6 +26,7 @@ object EnvRunner {
         val home = EnvPaths.homeDir(context).absolutePath
         val tmp = EnvPaths.tmpDir(context).absolutePath
         val nativeDir = context.applicationInfo.nativeLibraryDir
+        val prootLibDir = ensureProotLibLinks(context, nativeDir)
         val env = mutableMapOf(
             "PREFIX" to prefix,
             "HOME" to home,
@@ -36,10 +37,20 @@ object EnvRunner {
             "COLORTERM" to "truecolor",
             "LANG" to "C.UTF-8",
             "LC_ALL" to "C.UTF-8",
-            "LD_LIBRARY_PATH" to nativeDir
+            "LD_LIBRARY_PATH" to "$prootLibDir:$nativeDir"
         )
         env.putAll(extraEnv)
         return env
+    }
+
+    private fun ensureProotLibLinks(context: Context, nativeDir: String): String {
+        val dir = File(EnvPaths.prefixDir(context), "lib_proot").apply { mkdirs() }
+        val tallocSrc = File(nativeDir, "libtalloc.so")
+        val tallocLink = File(dir, "libtalloc.so.2")
+        if (tallocSrc.exists() && !tallocLink.exists()) {
+            runCatching { android.system.Os.symlink(tallocSrc.absolutePath, tallocLink.absolutePath) }
+        }
+        return dir.absolutePath
     }
 
     fun resolveShellCommand(context: Context, command: String): List<String> {

@@ -46,13 +46,16 @@ fun UsageScreen(
     val scope = rememberCoroutineScope()
     var report by remember { mutableStateOf<UsageReport?>(null) }
     var models by remember { mutableStateOf<List<AgyModelInfo>>(AgyDefaults.fallbackModels) }
+    var isOfflineModels by remember { mutableStateOf(true) }
     var isLoading by remember { mutableStateOf(false) }
 
     fun refresh(force: Boolean) {
         scope.launch {
             isLoading = true
             report = AgyCliClient.fetchUsage(context, forceRefresh = force)
-            models = AgyCliClient.fetchModels(context)
+            val mRes = AgyCliClient.fetchModels(context)
+            models = mRes.models
+            isOfflineModels = mRes.isOfflineFallback
             isLoading = false
         }
     }
@@ -157,7 +160,10 @@ fun UsageScreen(
         // Available Models card
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("Available Models", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    text = if (isOfflineModels) "Available Models (offline fallback)" else "Available Models",
+                    style = MaterialTheme.typography.titleMedium
+                )
                 models.forEach { model ->
                     Text("• ${model.displayName} (${model.id})", style = MaterialTheme.typography.bodySmall)
                 }

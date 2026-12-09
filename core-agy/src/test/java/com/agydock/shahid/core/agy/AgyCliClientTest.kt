@@ -38,4 +38,19 @@ class AgyCliClientTest {
         val report = AgyCliClient.parseUsageJson("User is not signed in. Run /login.", 1, 1000L)
         assertTrue(report.isSignedOut)
     }
+
+    @Test
+    fun parseCapturedFixturesMatchRealCliOutput() {
+        val modelsText = javaClass.classLoader!!.getResource("agy_models_sample.txt")!!.readText()
+        val models = AgyCliClient.parseModelsOutput(modelsText)
+        assertEquals(4, models.size)
+        assertEquals("gemini-4-hydrogen-medium", models[2].id)
+
+        val usageText = javaClass.classLoader!!.getResource("agy_usage_sample.json")!!.readText()
+        val usage = AgyCliClient.parseUsageJson(usageText, 0, 1000L)
+        assertFalse(usage.isSignedOut)
+        assertEquals(1, usage.groups.size)
+        assertEquals(81, usage.groups[0].buckets[0].remainingPercent)
+        assertEquals(97, usage.groups[0].buckets[1].remainingPercent)
+    }
 }

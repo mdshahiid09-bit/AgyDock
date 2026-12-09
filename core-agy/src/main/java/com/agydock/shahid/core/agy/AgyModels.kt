@@ -5,6 +5,11 @@ data class AgyModelInfo(
     val displayName: String
 )
 
+data class ModelsResult(
+    val models: List<AgyModelInfo>,
+    val isOfflineFallback: Boolean
+)
+
 data class UsageBucket(
     val id: String,
     val name: String,

@@ -78,6 +78,7 @@ fun ChatScreen(
     val activeConvId by AgyService.activeConversationId.collectAsState()
 
     var models by remember { mutableStateOf(AgyDefaults.fallbackModels) }
+    var isOfflineModels by remember { mutableStateOf(true) }
     var selectedModel by remember { mutableStateOf(AgyDefaults.fallbackModels.first()) }
     var showModelMenu by remember { mutableStateOf(false) }
 
@@ -100,7 +101,9 @@ fun ChatScreen(
             AgyService.loadSession(latest)
             activeSessionId = latest.id
         }
-        models = AgyCliClient.fetchModels(context)
+        val res = AgyCliClient.fetchModels(context)
+        models = res.models
+        isOfflineModels = res.isOfflineFallback
         if (models.isNotEmpty()) selectedModel = models.first()
     }
 
@@ -177,7 +180,12 @@ fun ChatScreen(
             Box {
                 AssistChip(
                     onClick = { showModelMenu = true },
-                    label = { Text(selectedModel.displayName) }
+                    label = {
+                        Text(
+                            if (isOfflineModels) "${selectedModel.displayName} (offline fallback)"
+                            else selectedModel.displayName
+                        )
+                    }
                 )
                 DropdownMenu(expanded = showModelMenu, onDismissRequest = { showModelMenu = false }) {
                     models.forEach { m ->
